@@ -25,6 +25,16 @@ import java.io.File
 object PartyTestBus {
     /** 播放页里收到就立刻改本地倍速，等价于点倍速按钮 */
     val speed = MutableStateFlow<Float?>(null)
+
+    /** 排障专用：seek 到指定毫秒，快速把播放位置推到片尾附近 */
+    val seek = MutableStateFlow<Long?>(null)
+
+    /** 排障专用：等价于点一次「下一集」 */
+    val next = MutableStateFlow(false)
+
+    /** 排障专用：影视库页面注册进来的 ViewModel，供 adb 直接触发刷新/查询 */
+    @Volatile
+    var scraper: io.legado.app.ui.main.video.VideoScraperViewModel? = null
 }
 
 object PartyTestCommands {
@@ -68,6 +78,69 @@ object PartyTestCommands {
                         PartyTestBus.speed.value = v
                         "speed=$v"
                     }
+                }
+
+                // 自动跳集回归用：直接 seek 到指定毫秒（一般传片尾前 5~10 秒）
+                "seek" -> {
+                    val ms = intent.getStringExtra("ms")?.toLongOrNull()
+                    if (ms == null) "seek=bad" else {
+                        PartyTestBus.seek.value = ms
+                        "seek=$ms"
+                    }
+                }
+
+                // 自动跳集回归用：等价于点一次「下一集」
+                "next" -> {
+                    PartyTestBus.next.value = true
+                    "next=true"
+                }
+
+                // 进度 / 最近观看 / 片头片尾 原样 dump，核对有没有「把旧集位置写进新集」
+                "progress" -> {
+                    val repo = org.koin.core.context.GlobalContext.get()
+                        .get<io.legado.app.data.repository.VideoSettingsRepository>()
+                    "progress=" + repo.videoProgressData
+                }
+
+                "recent" -> {
+                    val repo = org.koin.core.context.GlobalContext.get()
+                        .get<io.legado.app.data.repository.VideoSettingsRepository>()
+                    "recent=" + repo.recentWatchedVideos
+                }
+
+                "introDumpAll" -> {
+                    val repo = org.koin.core.context.GlobalContext.get()
+                        .get<io.legado.app.data.repository.VideoSettingsRepository>()
+                    "introOutro=" + repo.introOutroData + "\nepisode=" + repo.introOutroEpisodeData
+                }
+
+                // 影视库回归：等价于点右上角刷新
+                "librefresh" -> {
+                    val vm = PartyTestBus.scraper ?: return@runCatching "librefresh vm=null"
+                    vm.loadLibraryVideos()
+                    "librefresh start"
+                }
+
+                // 影视库回归：按剧名找剧，列出集 fid（play 命令要用）
+                "find" -> {
+                    val q = intent.getStringExtra("q").orEmpty()
+                    val vm = PartyTestBus.scraper ?: return@runCatching "find vm=null"
+                    val hit = vm.uiState.value.seriesList.filter { it.title.contains(q) }.take(3)
+                    if (hit.isEmpty()) "find=$q none"
+                    else hit.joinToString("\n") { s ->
+                        val eps = s.videos.take(6).joinToString(",") { v ->
+                            v.name.substringBeforeLast('.') + ":" + v.fid.take(8)
+                        }
+                        "series=${s.title} id=${s.id.take(10)} count=${s.videos.size} eps=$eps"
+                    }
+                }
+
+                // 影视库回归：查当前列表规模、本轮隐藏/提示
+                "libdump" -> {
+                    val vm = PartyTestBus.scraper ?: return@runCatching "libdump vm=null"
+                    val st = vm.uiState.value
+                    "libdump series=${st.seriesList.size} loading=${st.isLoading} scraping=${st.isScraping} " +
+                        "hidden=${st.hiddenSeriesTitles} msg=${st.syncMessage}"
                 }
 
                 "info" -> info()

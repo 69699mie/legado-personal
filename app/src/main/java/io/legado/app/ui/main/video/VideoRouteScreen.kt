@@ -167,6 +167,7 @@ import androidx.media3.ui.PlayerView
 import androidx.media3.ui.SubtitleView
 import coil3.compose.AsyncImage
 import io.legado.app.data.repository.VideoSettingsRepository
+import io.legado.app.help.video.AutoAdvancePolicy
 import io.legado.app.help.video.introoutro.EpisodeAudioCapture
 import io.legado.app.help.BackupToastGate
 import io.legado.app.help.storage.Backup
@@ -366,6 +367,20 @@ fun VideoScraperScreen(isActive: Boolean = true, modifier: Modifier = Modifier, 
     var showLoginConfirmDialog by remember { mutableStateOf(false) }
     var showManualScrapeDialog by remember { mutableStateOf(false) }
     var showAllHistoryPage by remember { mutableStateOf(false) }
+
+    // 回到前台静默同步网盘（限频 5 分钟，ViewModel 里再判一次），删掉的文件不用退出重进才消失
+    val libraryLifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(libraryLifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) viewModel.refreshLibraryIfStale()
+        }
+        libraryLifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { libraryLifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    if (io.legado.app.BuildConfig.TEST_HOOKS) {
+        // 仅测试包：把 ViewModel 挂到测试总线，adb 可直接触发刷新/查询
+        LaunchedEffect(Unit) { io.legado.app.help.watchparty.PartyTestBus.scraper = viewModel }
+    }
     var isSelectionMode by remember { mutableStateOf(false) }
     val selectedTitles = remember { mutableStateListOf<String>() }
     var viewAllCategory by remember { mutableStateOf<String?>(null) }
@@ -388,7 +403,8 @@ fun VideoScraperScreen(isActive: Boolean = true, modifier: Modifier = Modifier, 
         }
     }
 
-    val recentWatchedList = remember(uiState.seriesList, videoSettingsRepository.recentWatchedVideos) {
+    val recentWatchedList = remember(uiState.seriesList, uiState.hiddenSeriesTitles, videoSettingsRepository.recentWatchedVideos) {
+        val hiddenSeries = uiState.hiddenSeriesTitles
         val list = mutableListOf<RecentWatchedItem>()
         val seenSeries = mutableSetOf<String>()
         try {
@@ -396,7 +412,8 @@ fun VideoScraperScreen(isActive: Boolean = true, modifier: Modifier = Modifier, 
             for (i in 0 until jsonArray.length()) {
                 val obj = jsonArray.getJSONObject(i)
                 val sTitle = obj.optString("seriesTitle")
-                if (sTitle.isNotBlank() && !seenSeries.contains(sTitle)) {
+                // 本轮扫描确认已从网盘消失的剧：先从「最近观看」隐藏，缓存和进度下一轮再清
+                if (sTitle.isNotBlank() && sTitle !in hiddenSeries && !seenSeries.contains(sTitle)) {
                     seenSeries.add(sTitle)
                     list.add(RecentWatchedItem(obj.optString("fid"), obj.optString("title"), sTitle, obj.optString("coverPath"), obj.optLong("timestamp")))
                 }
@@ -518,6 +535,8 @@ fun VideoScraperScreen(isActive: Boolean = true, modifier: Modifier = Modifier, 
                     IconButton(onClick = { viewModel.loadLibraryVideos() }, enabled = !uiState.isLoading) { Icon(Icons.Default.Refresh, contentDescription = "刷新", tint = if (uiState.isLoading) Color.Gray else Color.Black) }
                 }
                 if (uiState.errorMsg != null && !uiState.isLoading) { Box(modifier = Modifier.fillMaxWidth().background(Color(0xFFFFCDD2)).padding(8.dp), contentAlignment = Alignment.Center) { AppText(uiState.errorMsg!!, color = Color.Red, style = MaterialTheme.typography.bodySmall) } }
+                // 每次刷新/回前台同步都给一句结果，别让「点了没反应」再次发生
+                if (uiState.syncMessage != null && !uiState.isLoading) { Box(modifier = Modifier.fillMaxWidth().background(Color(0xFFEEEEEE)).padding(6.dp), contentAlignment = Alignment.Center) { AppText(uiState.syncMessage!!, color = Color(0xFF555555), style = MaterialTheme.typography.bodySmall) } }
 
                 if (uiState.isLoading && uiState.seriesList.isEmpty()) {
                     Box(modifier = Modifier.fillMaxSize().background(AppBackgroundColor))
@@ -1053,6 +1072,10 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
                 .thenBy { it.name }
         )
     }
+    // 片尾轮询 / 播放器回调都是长生命周期，必须读「最新值」，不能读创建时捕获的集和列表
+    val sortedVideosState = rememberUpdatedState(sortedVideos)
+    val latestSeriesState = rememberUpdatedState(latestSeries)
+    val pendingFidState = rememberUpdatedState(uiState.pendingPlayFid)
 
     val isInMultiWindowMode = remember { activity?.isInMultiWindowMode == true }
     DisposableEffect(Unit) { view.keepScreenOn = true; onDispose { view.keepScreenOn = false } }
@@ -1283,9 +1306,14 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
         EpisodeAudioCapture.begin(currentFile.fid, latestSeries.title, season, episodeNumber ?: 0)
     }
 
-    var hasTriggeredAutoPlay by remember { mutableStateOf(false) }
     var hasAutoSkippedIntro by remember { mutableStateOf(false) }
-    var outroWarningTriggered by remember { mutableStateOf(false) }
+    // 自动跳集的三块状态都按「集」记，不按直链记：
+    // loadedFid = 播放器真正装载的集；advancedFid = 已经为哪一集推进过；warnedFid = 已经为哪一集弹过片尾提示
+    var loadedFid by remember { mutableStateOf<String?>(null) }
+    var advancedFid by remember { mutableStateOf<String?>(null) }
+    var warnedFid by remember { mutableStateOf<String?>(null) }
+    // 每次装载后第一次 READY 要检查「是不是从片尾起播」：是就回到 0，别一开播就跳下一集
+    var awaitingFirstReady by remember { mutableStateOf(false) }
     val audioManager = remember { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
     var hasRestoredProgress by remember { mutableStateOf(false) }
     var entryTime by remember { mutableLongStateOf(0L) }
@@ -1352,6 +1380,66 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
             android.util.Log.d("ProgressSave", "save fid=${fid.take(8)} pos=$pos force=$force")
         }
         viewModel.saveVideoProgress(fid, pos)
+    }
+
+    // 进度只允许写「播放器真正装载的那一集」，且位置不能越过这一集时长。
+    // 这条兜住切集空窗期把旧集片尾位置写进新集的事故。
+    fun saveOwnedProgress(pos: Long) {
+        val target = currentFileState.value?.fid ?: return
+        val durationNow = runCatching { exoPlayer.duration }.getOrDefault(0L)
+        if (!AutoAdvancePolicy.shouldSaveProgress(target, loadedFid, pos, durationNow)) {
+            if (io.legado.app.BuildConfig.TEST_HOOKS) {
+                android.util.Log.d(
+                    "VDiag",
+                    "skipProgress target=${target.take(8)} loaded=${loadedFid?.take(8)} pos=$pos dur=$durationNow"
+                )
+            }
+            return
+        }
+        saveProgressPoint(target, pos)
+    }
+
+    fun autoAdvanceSnapshot(partyBlocked: Boolean): AutoAdvancePolicy.State = AutoAdvancePolicy.State(
+        loadedFid = loadedFid,
+        uiFid = currentFileState.value?.fid,
+        pendingFid = pendingFidState.value,
+        orderedFids = sortedVideosState.value.map { it.fid },
+        positionMs = runCatching { exoPlayer.currentPosition }.getOrDefault(0L),
+        durationMs = runCatching { exoPlayer.duration }.getOrDefault(0L),
+        outroStartMs = outroStartMs,
+        advancedFid = advancedFid,
+        warningFid = warnedFid,
+        partyActive = partyBlocked,
+    )
+
+    // 片尾提示 / 片尾跳集 / 播完跳集 的唯一入口：都走这里，保证同一集只推进一次
+    fun tryAutoAdvance(trigger: AutoAdvancePolicy.Trigger) {
+        // 一起看：片尾提示和片尾跳一律禁用（两端会互相拽）；播完跳集只禁加入端，房主仍要推进
+        val partyBlocked = when (trigger) {
+            AutoAdvancePolicy.Trigger.ENDED -> partyState.active && !partyState.isHost
+            else -> partyState.active
+        }
+        when (val decision = AutoAdvancePolicy.decide(autoAdvanceSnapshot(partyBlocked), trigger)) {
+            is AutoAdvancePolicy.Decision.Advance -> {
+                val next = sortedVideosState.value.firstOrNull { it.fid == decision.nextFid } ?: return
+                advancedFid = loadedFid
+                if (io.legado.app.BuildConfig.TEST_HOOKS) {
+                    android.util.Log.d(
+                        "VDiag",
+                        "advance trigger=$trigger from=${loadedFid?.take(8)} to=${next.fid.take(8)} pos=${exoPlayer.currentPosition}"
+                    )
+                }
+                viewModel.playVideo(context, latestSeriesState.value, next)
+            }
+            is AutoAdvancePolicy.Decision.Warn -> {
+                warnedFid = loadedFid
+                playerToastMessage = if (decision.isLast) "已是最新集" else "即将跳过片尾"
+            }
+            is AutoAdvancePolicy.Decision.NoNext -> {
+                if (warnedFid == loadedFid) playerToastMessage = "已是最新集"
+            }
+            else -> Unit
+        }
     }
 
     // 切集/离开播放页时补写：这里必须用"进入时快照下来的 fid"，不能等 onDispose 再读当前集
@@ -1521,14 +1609,28 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
 
     DisposableEffect(url) { entryTime = System.currentTimeMillis(); onDispose { val watchTime = System.currentTimeMillis() - entryTime; if (watchTime > 0) videoSettingsRepository.totalVideoWatchTime += watchTime } }
 
-    LaunchedEffect(url) {
+    LaunchedEffect(url, currentFile.fid) {
         currentPosition = 0L; duration = 0L; bufferedPosition = 0L
-        hasRestoredProgress = false; hasTriggeredAutoPlay = false; hasAutoSkippedIntro = false
-        outroWarningTriggered = false
+        hasRestoredProgress = false; hasAutoSkippedIntro = false
+        // 切集前先把「旧集自己的位置」写正（用 loadedFid，而不是界面上已经换成的新集）
+        loadedFid?.let { saveProgressPoint(it, exoPlayer.currentPosition) }
+        // 再清归属：下面 stop() 会触发 onPlayWhenReadyChanged(false)，
+        // 不清的话停播瞬间的旧位置会被写到「界面上已经换好的新集」名下
+        loadedFid = null
         exoPlayer.stop(); exoPlayer.clearMediaItems()
 
         val savedPos = viewModel.getVideoProgress(currentFile.fid)
-        val startPositionMs = if (savedPos > 0L) savedPos else 0L
+        // 上次已经看到片尾（含旧版本把整集时长写进进度的情况）：从头开始，
+        // 不要从片尾起播——否则一起播就触发跳集，看起来就是「点开这集直接跳到下一集」
+        val resumeFromEnd = outroStartMs > 0L && savedPos >= outroStartMs
+        val startPositionMs = AutoAdvancePolicy.resumePosition(savedPos, outroStartMs)
+        if (io.legado.app.BuildConfig.TEST_HOOKS) {
+            android.util.Log.d(
+                "VDiag",
+                "prepare fid=${currentFile.fid.take(8)} saved=$startPositionMs rawSaved=$savedPos " +
+                    "resumeFromEnd=$resumeFromEnd dur=$duration outro=$outroStartMs pending=${pendingFidState.value?.take(8)}"
+            )
+        }
 
         var totalLength = currentFile.size
 
@@ -1601,6 +1703,9 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
             .createMediaSource(mediaItem)
 
         exoPlayer.setMediaSource(mediaSource)
+        // 装载完成后才认这一集，进度写入和自动推进都以它为准
+        loadedFid = currentFile.fid
+        awaitingFirstReady = true
         if (startPositionMs > 0L) exoPlayer.seekTo(startPositionMs)
         exoPlayer.prepare()
         // 🌟 每次重新 prepare（切集/重新加载）后重申一次倍速，防止速度被 prepare 重置回 1.0x
@@ -1614,7 +1719,7 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
         // 播放中每 10 秒写一次；暂停/退出/切集/播完/拖完松手另有补写点
         while (isPlaying) {
             delay(PROGRESS_SAVE_INTERVAL_MS)
-            saveProgressPoint(currentFile.fid, exoPlayer.currentPosition)
+            saveOwnedProgress(exoPlayer.currentPosition)
         }
     }
 
@@ -1628,7 +1733,8 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
                 isPlaying = playWhenReady
                 // 暂停即补写：锁屏、切后台、手点暂停都走这里，别等 10 秒一跳
                 if (!playWhenReady) {
-                    currentFileState.value?.let { saveProgressPoint(it.fid, exoPlayer.currentPosition) }
+                    // 只写「播放器真正装载的那一集」；切集空窗期这里会被归属校验挡掉
+                    saveOwnedProgress(exoPlayer.currentPosition)
                 }
             }
             override fun onIsPlayingChanged(playing: Boolean) {
@@ -1640,11 +1746,24 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
                 if (state == Player.STATE_ENDED) isPlaying = false
                 if (state == Player.STATE_ENDED) {
                     // 播完补写一次完整时长，别让后面的收尾逻辑读到最后一次 10 秒前的旧位置
-                    currentFileState.value?.let { saveProgressPoint(it.fid, exoPlayer.duration) }
+                    saveOwnedProgress(exoPlayer.duration)
                 }
                 if (state == Player.STATE_READY) {
                     duration = exoPlayer.duration.coerceAtLeast(0L)
                     EpisodeAudioCapture.setDuration(duration)
+                    // 首次就绪时如果落在片尾（旧版本把整集时长写进进度），回到 0 重播，
+                    // 避免「点开一集立刻又跳下一集」
+                    if (awaitingFirstReady && duration > 0L) {
+                        awaitingFirstReady = false
+                        val pos = exoPlayer.currentPosition
+                        if (pos >= duration - 3000L) {
+                            exoPlayer.seekTo(0L)
+                            currentPosition = 0L
+                            if (io.legado.app.BuildConfig.TEST_HOOKS) {
+                                android.util.Log.d("VDiag", "clampEndStart fid=${loadedFid?.take(8)} from=$pos dur=$duration")
+                            }
+                        }
+                    }
                     // 一起看房间里一律不自动跳片头：两端标记不一致会把位置同步来回拽
                     if (introEndMs > 0 && !hasAutoSkippedIntro && !partyState.active &&
                         exoPlayer.currentPosition < introEndMs
@@ -1669,14 +1788,8 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
                         }
                     }
                 } else if (state == Player.STATE_ENDED) {
-                    val idx = sortedVideos.indexOfFirst { it.fid == currentFile.fid }
-                    if (idx != -1 && idx < sortedVideos.size - 1) {
-                        viewModel.playVideo(context, latestSeries, sortedVideos[idx + 1])
-                    } else {
-                        if (!outroWarningTriggered) {
-                            playerToastMessage = "已是最新集"
-                        }
-                    }
+                    // 播完跳集和片尾跳集共用同一个闸门，谁先触发谁算数，绝不各跳一次
+                    tryAutoAdvance(AutoAdvancePolicy.Trigger.ENDED)
                 }
             }
             override fun onTracksChanged(tracks: Tracks) {
@@ -1776,31 +1889,14 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
             if (!isDraggingSeekBar) { currentPosition = exoPlayer.currentPosition; bufferedPosition = exoPlayer.bufferedPosition }
             EpisodeAudioCapture.onPosition(exoPlayer.currentPosition)
 
-            // 一起看房间里一律不自动跳片尾（同上，避免两端互相拽）
-            if (outroStartMs > 0 && duration > 0 && outroStartMs < duration && !partyState.active) {
-                val outroTriggerPos = outroStartMs
-                val warningPos = (outroTriggerPos - 6000L).coerceAtLeast(0L)
-
-                if (currentPosition >= warningPos && !outroWarningTriggered) {
-                    outroWarningTriggered = true
-                    val idx = sortedVideos.indexOfFirst { it.fid == currentFile.fid }
-                    if (idx == sortedVideos.size - 1) {
-                        playerToastMessage = "已是最新集"
-                    } else {
-                        playerToastMessage = "即将跳过片尾"
-                    }
-                }
-
-                if (currentPosition >= outroTriggerPos) {
-                    val idx = sortedVideos.indexOfFirst { it.fid == currentFile.fid }
-                    if (idx != -1 && idx < sortedVideos.size - 1) {
-                        if (!hasTriggeredAutoPlay) {
-                            hasTriggeredAutoPlay = true
-                            viewModel.playVideo(context, latestSeries, sortedVideos[idx + 1])
-                        }
-                    }
-                }
+            // 用户把进度退回到片尾提示点之前（二刷/拖回去），这一集允许重新推进一次
+            if (AutoAdvancePolicy.shouldResetAdvanced(advancedFid, loadedFid, currentPosition, outroStartMs)) {
+                advancedFid = null
             }
+
+            // 一起看房间、切集空窗期一律不提示不推进，判断全部交给 AutoAdvancePolicy
+            tryAutoAdvance(AutoAdvancePolicy.Trigger.WARNING)
+            tryAutoAdvance(AutoAdvancePolicy.Trigger.OUTRO)
             delay(1000)
         }
     }
@@ -1860,6 +1956,27 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
             exoPlayer.setPlaybackParameters(PlaybackParameters(playbackSpeed, 1.0f))
             android.util.Log.d("WatchParty", "test speed applied=$playbackSpeed")
             io.legado.app.help.watchparty.PartyTestBus.speed.value = null
+        }
+        // 自动跳集回归：adb 直接把位置推到片尾附近，不用真等十几分钟
+        val testSeek by io.legado.app.help.watchparty.PartyTestBus.seek.collectAsStateWithLifecycle()
+        LaunchedEffect(testSeek) {
+            val ms = testSeek ?: return@LaunchedEffect
+            exoPlayer.seekTo(ms)
+            currentPosition = ms
+            android.util.Log.d("VDiag", "testSeek to=$ms fid=${loadedFid?.take(8)}")
+            io.legado.app.help.watchparty.PartyTestBus.seek.value = null
+        }
+        // 自动跳集回归：等价于点一次「下一集」
+        val testNext by io.legado.app.help.watchparty.PartyTestBus.next.collectAsStateWithLifecycle()
+        LaunchedEffect(testNext) {
+            if (!testNext) return@LaunchedEffect
+            io.legado.app.help.watchparty.PartyTestBus.next.value = false
+            val list = sortedVideosState.value
+            val idx = list.indexOfFirst { it.fid == loadedFid }
+            if (idx != -1 && idx < list.size - 1) {
+                android.util.Log.d("VDiag", "testNext from=${loadedFid?.take(8)} to=${list[idx + 1].fid.take(8)}")
+                viewModel.playVideo(context, latestSeriesState.value, list[idx + 1])
+            }
         }
     }
 
@@ -2428,8 +2545,8 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
                                 IconButton(onClick = { togglePlayPause(); pushLocalAction() }, modifier = Modifier.size(40.dp)) { Icon(if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow, null, tint = Color.White, modifier = Modifier.size(28.dp)) }
                                 IconButton(onClick = { val videos = sortedVideos; val idx = videos.indexOfFirst { it.fid == currentFile.fid }; if (idx != -1 && idx < videos.size - 1) viewModel.playVideo(context, latestSeries, videos[idx + 1]) }, modifier = Modifier.size(36.dp)) { Icon(Icons.Default.SkipNext, null, tint = Color.White, modifier = Modifier.size(24.dp)) }
                                 if (isLandscape) AppText(text = if (outroStartMs > 0 && duration > outroStartMs) formatIntroOutro(((duration - outroStartMs) / 1000L).toInt()) else "片尾", color = Color.White, fontSize = 12.sp, modifier = Modifier.combinedClickable(
-                                    onClick = { if (duration > 0 && currentPosition in 1 until duration) { outroStartMs = currentPosition; outroSrc = "manual"; viewModel.saveEpisodeIntroOutro(currentFile.fid, episodeKey, introEndMs, outroStartMs, introSource = introSrc.ifBlank { "manual" }, outroSource = "manual"); outroWarningTriggered = false } },
-                                    onLongClick = { outroStartMs = 0L; viewModel.saveEpisodeIntroOutro(currentFile.fid, episodeKey, introEndMs, 0L, introSource = introSrc.ifBlank { "manual" }, outroSource = "manual"); outroWarningTriggered = false }
+                                    onClick = { if (duration > 0 && currentPosition in 1 until duration) { outroStartMs = currentPosition; outroSrc = "manual"; viewModel.saveEpisodeIntroOutro(currentFile.fid, episodeKey, introEndMs, outroStartMs, introSource = introSrc.ifBlank { "manual" }, outroSource = "manual"); warnedFid = null } },
+                                    onLongClick = { outroStartMs = 0L; viewModel.saveEpisodeIntroOutro(currentFile.fid, episodeKey, introEndMs, 0L, introSource = introSrc.ifBlank { "manual" }, outroSource = "manual"); warnedFid = null }
                                 ).padding(horizontal = 8.dp, vertical = 4.dp))
                             }
                             if (isLandscape) AppText(text = "选集", color = Color.White, modifier = Modifier.clickable { showEpisodeDrawer = true }.padding(8.dp)) else Spacer(modifier = Modifier.width(32.dp))

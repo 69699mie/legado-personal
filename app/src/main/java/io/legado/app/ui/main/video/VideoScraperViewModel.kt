@@ -10,10 +10,12 @@ import io.legado.app.data.entities.VideoScrapedEntity
 import io.legado.app.data.repository.VideoSettingsRepository
 import io.legado.app.help.video.introoutro.EpisodeIntroOutro
 import io.legado.app.help.video.introoutro.EpisodeIntroOutroStore
+import io.legado.app.help.video.LibrarySyncPolicy
 import io.legado.app.help.watchparty.WatchPartySession
 import io.legado.app.utils.ParsedVideoName
 import io.legado.app.utils.VideoFileNameParser
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -137,6 +139,14 @@ class VideoScraperViewModel(
         private const val GAP_RETRY_INTERVAL_MS = 12L * 60 * 60 * 1000
         /** 缺口最多重试 6 次（约 3 天），之后不再请求，避免对永远不会有标题的集反复刮 */
         private const val GAP_MAX_ATTEMPTS = 6
+
+        /**
+         * 扫描单飞门闩放在进程级：影视库页可能在多个宿主里各持一个 ViewModel 实例，
+         * 实例级门闩挡不住两个实例同时扫描（实测会并发两轮、把缺席计数写乱）。
+         */
+        private val libraryScanRunning = java.util.concurrent.atomic.AtomicBoolean(false)
+        @Volatile
+        private var lastLibraryScanAt = 0L
     }
 
     private val client = OkHttpClient.Builder()
@@ -763,18 +773,25 @@ class VideoScraperViewModel(
     }
 
     fun loadLibraryVideos() {
+        // 单飞：用原子门闩而不是只看 Job 状态——刷新按钮和回前台自动刷新可能在不同线程同时进来，
+        // 只判 isActive 会两边都通过，扫描就并发跑两轮，把缺席计数和缓存写乱
+        if (!libraryScanRunning.compareAndSet(false, true)) return
         val cookie = _uiState.value.cookie
         val apiKey = _uiState.value.tmdbApiKey
         val libs = _uiState.value.selectedLibraryFids
 
         if (libs.isEmpty()) {
             _uiState.update { it.copy(seriesList = emptyList(), errorMsg = "请先勾选文件夹", isLoading = false, isScraping = false) }
+            libraryScanRunning.set(false)
             return
         }
 
-        _uiState.update { it.copy(errorMsg = null) }
+        _uiState.update { it.copy(errorMsg = null, isLoading = true, syncMessage = null) }
+        if (io.legado.app.BuildConfig.TEST_HOOKS) {
+            android.util.Log.d("LibScan", "start libs=${libs.size} cached=${scrapedCache.size}")
+        }
 
-        viewModelScope.launch {
+        libraryScanJob = viewModelScope.launch {
             try {
                 val allVideos = mutableListOf<QuarkFile>()
                 val loadedOkFids = mutableSetOf<String>()
@@ -822,29 +839,36 @@ class VideoScraperViewModel(
 
                 val validIds = groupedSeries.map { it.id }.toSet()
 
-                // ===== 删除判定：目录读取失败时整轮跳过（宁可晚删，不可误删）=====
-                val anyLibFailed = libs.any { it !in loadedOkFids }
-                if (!anyLibFailed) {
+                // ===== 删除判定：当轮先从界面隐藏，连续两轮仍缺失才清缓存和进度 =====
+                // 目录读取失败时整轮跳过（宁可晚删，不可误删）
+                var hiddenTitles: Set<String> = emptySet()
+                var purgedSeries = 0
+                if (LibrarySyncPolicy.canJudgeDeletion(libs.size, loadedOkFids.size)) {
                     val missMap = readMissMap()
                     var missChanged = false
                     var cacheChanged = false
                     val invalidIds = scrapedCache.keys.filter { it !in validIds }
+                    val hidden = mutableSetOf<String>()
                     invalidIds.forEach { id ->
                         val item = scrapedCache[id]
-                        val miss = (missMap[id] ?: 0) + 1
+                        item?.title?.takeIf { it.isNotBlank() }?.let { hidden.add(it) }
+                        val decision = LibrarySyncPolicy.onMissing(missMap[id] ?: 0)
                         missChanged = true
-                        if (miss >= 2) {
+                        if (decision.purgeNow) {
                             missMap.remove(id)
                             item?.let { purgeSeriesData(it.title, it.cachedVideos.map { v -> v.fid }) }
                             scrapedCache.remove(id)
+                            purgedSeries++
                             cacheChanged = true
                         } else {
-                            missMap[id] = miss
+                            missMap[id] = decision.missCount
                         }
                     }
                     validIds.forEach { id -> if (missMap.remove(id) != null) missChanged = true }
                     if (missChanged) writeMissMap(missMap)
                     if (cacheChanged) saveScrapedCache()
+                    hiddenTitles = hidden
+                    _uiState.update { it.copy(hiddenSeriesTitles = hiddenTitles) }
                 }
 
                 val tasks = mutableListOf<ScrapeTask>()
@@ -935,20 +959,49 @@ class VideoScraperViewModel(
 
                 _uiState.update { it.copy(seriesList = finalSeriesList) }
                 
+                val syncMsg = when {
+                    hiddenTitles.isNotEmpty() -> "已同步：" + hiddenTitles.size + " 部已从网盘删除" +
+                        if (purgedSeries > 0) "，已清理 $purgedSeries 部" else "，再刷新一次后清理"
+                    tasks.isNotEmpty() -> "已同步：${tasks.size} 部有变化，正在刮削"
+                    else -> "已同步，内容无变化"
+                }
+                if (io.legado.app.BuildConfig.TEST_HOOKS) {
+                    android.util.Log.d(
+                        "LibScan",
+                        "end series=${finalSeriesList.size} videos=${uniqueVideos.size} hidden=${hiddenTitles.size} " +
+                            "purged=$purgedSeries tasks=${tasks.size} msg=$syncMsg"
+                    )
+                }
+
                 if (apiKey.isNotBlank() && tasks.isNotEmpty()) {
-                    _uiState.update { it.copy(isScraping = true) }
+                    _uiState.update { it.copy(isScraping = true, syncMessage = syncMsg) }
                     scrapeSeriesPosters(tasks, apiKey, _uiState.value.tmdbBaseUrl)
                 } else {
                     hasLoadedLibrary = true
-                    _uiState.update { it.copy(isLoading = false, isScraping = false) }
+                    _uiState.update { it.copy(isLoading = false, isScraping = false, syncMessage = syncMsg) }
                     handlePendingPlayRequest()
                     saveScrapedCache() 
                 }
 
             } catch (e: Exception) {
                 _uiState.update { it.copy(isLoading = false, isScraping = false, errorMsg = "扫描异常: ${e.message}") }
+            } finally {
+                lastLibraryScanAt = System.currentTimeMillis()
+                libraryScanRunning.set(false)
             }
         }
+    }
+
+    /**
+     * 回到前台时的静默同步：距上次扫描不足 5 分钟、或已有一轮在跑，就直接跳过。
+     * 只做增量判断，不强制重刮，避免频繁拉 TMDB。
+     */
+    fun refreshLibraryIfStale(minIntervalMs: Long = 5 * 60 * 1000L) {
+        if (libraryScanJob?.isActive == true) return
+        if (_uiState.value.selectedLibraryFids.isEmpty()) return
+        val now = System.currentTimeMillis()
+        if (lastLibraryScanAt > 0L && now - lastLibraryScanAt < minIntervalMs) return
+        loadLibraryVideos()
     }
 
     private fun aggregateToSeries(videos: List<QuarkFile>): List<MediaSeries> {
@@ -1796,18 +1849,23 @@ class VideoScraperViewModel(
         val isSameSeriesSwitch = _uiState.value.currentSeries?.id == realSeries.id && _uiState.value.playUrl != null
 
         if (isSameSeriesSwitch) {
-            _uiState.update { it.copy(playTitle = titleText, currentSeries = realSeries) }
+            _uiState.update { it.copy(playTitle = titleText, currentSeries = realSeries, pendingPlayFid = file.fid) }
         } else {
-            _uiState.update { it.copy(playUrl = null, playTitle = titleText, currentSeries = realSeries, currentPlayFile = file, isDirectPlay = false) }
+            _uiState.update { it.copy(playUrl = null, playTitle = titleText, currentSeries = realSeries, currentPlayFile = file, pendingPlayFid = null, isDirectPlay = false) }
         }
+        val requestToken = ++playRequestToken
 
         viewModelScope.launch {
             val url = withContext(Dispatchers.IO) {
                 fetchDirectDownloadUrl(file.fid, cookie)
             }
 
+            // 连点上一/下一集时可能有多条请求在飞：只认最后一次请求的结果，
+            // 过期结果直接丢掉，避免旧集直链把新集顶掉
+            if (isSameSeriesSwitch && requestToken != playRequestToken) return@launch
+
             if (url != null) {
-                _uiState.update { it.copy(playUrl = url, currentPlayFile = file) }
+                _uiState.update { it.copy(playUrl = url, currentPlayFile = file, pendingPlayFid = null) }
             } else {
                 val detail = lastQuarkError ?: "未知错误"
                 stopPlaying()
@@ -1834,6 +1892,12 @@ class VideoScraperViewModel(
     /** 正在播的这一集是不是「房主下发的直链」：跨账号链接不能带本机 Cookie，否则会被网盘判成越权 */
     @Volatile
     private var peerLinkFid: String? = null
+
+    /** 连点切集时用来丢弃过期请求的结果，只认最后一次请求 */
+    private var playRequestToken = 0L
+
+    /** 影视库扫描单飞：同一时间只允许一轮，防止连点刷新互相抢缓存和缺席计数 */
+    private var libraryScanJob: Job? = null
 
     fun isPeerLink(fid: String): Boolean = peerLinkFid != null && peerLinkFid == fid
 
@@ -2144,7 +2208,7 @@ class VideoScraperViewModel(
     }
 
     fun stopPlaying() {
-        _uiState.update { it.copy(playUrl = null, playTitle = null, currentPlayFile = null, isDirectPlay = false) }
+        _uiState.update { it.copy(playUrl = null, playTitle = null, currentPlayFile = null, pendingPlayFid = null, isDirectPlay = false) }
     }
 
     fun clearRecentWatched() {
@@ -2253,9 +2317,15 @@ data class VideoUiState(
     val playUrl: String? = null,
     val playTitle: String? = null,
     val currentPlayFile: QuarkFile? = null,
+    /** 正在换集、还没拿到直链的目标 fid；非空期间播放页禁止推进/写进度 */
+    val pendingPlayFid: String? = null,
     val downloadThreads: Int = 6,
     val isDirectPlay: Boolean = false,
     val bannerLogic: String = "智能推荐",
     val categoryOrder: String = "最近观看,剧集,电影,动漫,综艺",
-    val autoIntroOutro: Boolean = false
+    val autoIntroOutro: Boolean = false,
+    /** 本轮扫描结果提示：已同步 / 删了几部 / 正在刮削 */
+    val syncMessage: String? = null,
+    /** 本轮扫描确认已从网盘消失的剧名：先从界面隐藏，下一轮仍缺失才清缓存和进度 */
+    val hiddenSeriesTitles: Set<String> = emptySet()
 )
