@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 只在 appHooktest 变体合并进清单；正式包 appRelease 不含本文件，也就没有这两个入口 -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <application>
+
+        <!-- 验证包：adb 广播驱动「一起看」流程 -->
+        <receiver
+            android:name=".help.watchparty.PartyTestReceiver"
+            android:enabled="true"
+            android:exported="true"
+            tools:ignore="ExportedReceiver">
+            <intent-filter>
+                <action android:name="com.mie.reading.PARTY_TEST" />
+            </intent-filter>
+        </receiver>
+
+        <!-- 验证包：adb am startservice 驱动同一套命令，结果写到 files/party_test.txt -->
+        <service
+            android:name=".help.watchparty.PartyTestService"
+            android:enabled="true"
+            android:exported="true"
+            android:stopWithTask="true"
+            tools:ignore="ExportedService" />
+
+    </application>
+
+</manifest>

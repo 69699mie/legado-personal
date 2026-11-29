@@ -5,14 +5,16 @@ import android.content.Context
 import android.content.Intent
 import android.util.Log
 import io.legado.app.BuildConfig
-import kotlinx.coroutines.flow.MutableStateFlow
 import java.io.File
 
 /**
  * 仅供测试：用 adb 驱动「一起看」的建/加/批/退、以及改倍速，
  * 不再靠点屏幕、也不用往输入框打字（中文输入法会把密码里的字母吃掉）。
  *
- * 两种入口，都只在 -PpartyTestHooks=true 打包时可用；正式包里都是关的：
+ * 只存在于 appHooktest 变体（./gradlew :app:assembleAppHooktest）：
+ * 正式包 appRelease 不编译这个源集，也没有清单条目，包里连类名都搜不到。
+ *
+ * 两种入口：
  * 1) Service（推荐，Service 无界面，不会把播放页顶到后台；MIUI 又会卡广播队列）：
  *      adb shell am startservice -n com.mie.reading/io.legado.app.help.watchparty.PartyTestService \
  *          --es cmd create
@@ -22,21 +24,6 @@ import java.io.File
  *      adb shell am broadcast -a com.mie.reading.PARTY_TEST -f 0x01000020 \
  *          -n com.mie.reading/.help.watchparty.PartyTestReceiver --es cmd create
  */
-object PartyTestBus {
-    /** 播放页里收到就立刻改本地倍速，等价于点倍速按钮 */
-    val speed = MutableStateFlow<Float?>(null)
-
-    /** 排障专用：seek 到指定毫秒，快速把播放位置推到片尾附近 */
-    val seek = MutableStateFlow<Long?>(null)
-
-    /** 排障专用：等价于点一次「下一集」 */
-    val next = MutableStateFlow(false)
-
-    /** 排障专用：影视库页面注册进来的 ViewModel，供 adb 直接触发刷新/查询 */
-    @Volatile
-    var scraper: io.legado.app.ui.main.video.VideoScraperViewModel? = null
-}
-
 object PartyTestCommands {
 
     fun log(msg: String) = Log.d("PartyTest", msg)

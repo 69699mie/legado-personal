@@ -59,6 +59,12 @@ Party-Info   12d47ff6
 
 注意：`targetSdk` 高，隐式广播会被拒，必须显式组件 + `0x01000000` 标志（脚本已处理）。
 
+**构建入口（两种变体，别再混）**
+
+- 正式包：`gradlew :app:assembleAppRelease` —— 不含任何测试钩子：钩子源码只在 `app/src/hooktest`，正式变体不编译；清单无 `PartyTest*` 条目；R8 后 dex 里搜不到 `PartyTest` 符号。
+- 验证包：`gradlew :app:assembleAppHooktest` —— 唯一带钩子的变体，同签名同 applicationId，覆盖安装后数据不丢，日志不被 log-strip 规则剥掉。
+- 已废弃：`-PpartyTestHooks=true` 打包属性（现在不再读这个属性）。
+
 **L3 真机 UI（只截关键帧）**
 
 只验三件事：横幅位置/是否常显、倒计时数字、有无 toast。每轮最多 3 张截图，其余交给 L1/L2。

@@ -66,11 +66,9 @@ android {
             "\"${project.findProperty("CronetMainVersion")}\""
         )
 
-        // 一起看的测试钩子：只有打包时加 -PpartyTestHooks=true 才启用（BuildConfig.TEST_HOOKS + 清单里的接收器）
-        // 平时与云端 CI 构建都不带这个属性 → 是 "false"，正式包里这个广播入口不存在
-        val partyTestHooks = providers.gradleProperty("partyTestHooks").getOrElse("false")
-        buildConfigField("boolean", "TEST_HOOKS", partyTestHooks)
-        manifestPlaceholders["partyTestHooks"] = partyTestHooks
+        // 一起看的测试钩子：只属于 appHooktest 变体（源码在 app/src/hooktest，清单条目也在那边）。
+        // 正式包 appRelease / debug 都是常量 false，R8 会把相关分支和信号类一起删掉。
+        buildConfigField("boolean", "TEST_HOOKS", "false")
 
         javaCompileOptions {
             annotationProcessorOptions {
@@ -99,14 +97,25 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
                 "cronet-proguard-rules.pro",
-                *(
-                    // 验证包（-PpartyTestHooks=true）保留日志，正式包才剥掉 Log 调用
-                    if (providers.gradleProperty("partyTestHooks").getOrElse("false").toBoolean()) {
-                        arrayOf<String>()
-                    } else {
-                        arrayOf("proguard-log-strip.pro")
-                    }
-                )
+                "proguard-log-strip.pro"
+            )
+        }
+        // 验证包：唯一带「一起看」测试钩子的变体（源码/清单在 app/src/hooktest）。
+        //   ./gradlew :app:assembleAppHooktest
+        // 与正式包同一签名、同一 applicationId，装机后数据不丢；日志不被 log-strip 规则剥掉。
+        create("hooktest") {
+            signingConfig = signingConfigs.getByName("myConfig")
+            manifestPlaceholders["app_name"] = "@string/app_name"
+            buildConfigField("boolean", "TEST_HOOKS", "true")
+            isMinifyEnabled = true
+            isShrinkResources = true
+            versionNameSuffix = "-hooktest"
+            // 子模块（:modules:book / :modules:rhino）没有这个 buildType，按 release 匹配
+            matchingFallbacks += listOf("release")
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+                "cronet-proguard-rules.pro"
             )
         }
         create("noR8") {
