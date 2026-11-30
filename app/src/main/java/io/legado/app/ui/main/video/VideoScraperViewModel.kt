@@ -13,6 +13,7 @@ import io.legado.app.help.video.introoutro.EpisodeAudioStore
 import io.legado.app.help.video.introoutro.EpisodeIntroOutro
 import io.legado.app.help.video.introoutro.EpisodeIntroOutroStore
 import io.legado.app.help.video.LibrarySyncPolicy
+import io.legado.app.help.video.VideoSeasonTitle
 import io.legado.app.help.watchparty.WatchPartySession
 import io.legado.app.utils.ParsedVideoName
 import io.legado.app.utils.VideoFileNameParser
@@ -168,6 +169,9 @@ class VideoScraperViewModel(
     private var hasLoadedLibrary = false
     private val libraryNames = mutableMapOf<String, String>()
     private val excludedFids = mutableSetOf<String>()
+
+    /** 排除目录的相对路径（fid -> "动漫/镇魂街/第二季"），删除判定靠它跳过错清 */
+    private val excludedPaths = mutableMapOf<String, String>()
     
     private var lastQuarkError: String? = null
     private val scrapedCache = ConcurrentHashMap<String, ScrapeCacheItem>()
@@ -185,8 +189,13 @@ class VideoScraperViewModel(
             }
         }
         
-        videoSettingsRepository.excludedLibraryFids.split(",").filter { it.isNotBlank() }.forEach {
-            excludedFids.add(it)
+        videoSettingsRepository.excludedLibraryFids.split(",").filter { it.isNotBlank() }.forEach { raw ->
+            // 新格式 "fid:相对路径"，老数据只有 fid，按纯 fid 兼容
+            val fid = raw.substringBefore(":").trim()
+            if (fid.isBlank()) return@forEach
+            excludedFids.add(fid)
+            val path = raw.substringAfter(":", "").trim()
+            if (path.isNotBlank()) excludedPaths[fid] = path
         }
         
         _uiState.update {
@@ -739,32 +748,64 @@ class VideoScraperViewModel(
         loadLibraryVideos()
     }
 
-    fun toggleLibrary(fid: String, name: String) {
+    fun toggleLibrary(fid: String, relativePath: String) {
         val current = _uiState.value.selectedLibraryFids.toMutableSet()
-        val currentParentFid = _uiState.value.currentFid
+        // 祖先链：从根一路点进当前这一层经过的所有目录。只要链上任意一层是库根，
+        // 当前这层就已经在库里了 —— 点它的子项只能是「排除」，不能再被当成新库根。
+        // 以前的写法只看"直接父级是不是库根"，所以进到「镇魂街」后点「第二季」
+        // 会被当成新增库，永远排除不掉季级目录。
+        val ancestors = pathHistory.toList() + _uiState.value.currentFid
+        val insideLibrary = ancestors.any { current.contains(it) }
 
         if (current.contains(fid)) {
             current.remove(fid)
             libraryNames.remove(fid)
             excludedFids.remove(fid)
+            excludedPaths.remove(fid)
         } else if (excludedFids.contains(fid)) {
             excludedFids.remove(fid)
+            excludedPaths.remove(fid)
+        } else if (insideLibrary) {
+            excludedFids.add(fid)
+            if (relativePath.isNotBlank()) excludedPaths[fid] = relativePath
         } else {
-            if (current.contains(currentParentFid)) {
-                excludedFids.add(fid)
-            } else {
-                current.add(fid)
-                libraryNames[fid] = name
-            }
+            current.add(fid)
+            libraryNames[fid] = relativePath
         }
 
         val saveString = current.joinToString(",") { f -> "$f:${libraryNames[f] ?: ""}" }
         videoSettingsRepository.libraryFids = saveString
-        videoSettingsRepository.excludedLibraryFids = excludedFids.joinToString(",")
+        videoSettingsRepository.excludedLibraryFids = excludedFids.joinToString(",") { f ->
+            val path = excludedPaths[f]
+            if (path.isNullOrBlank()) f else "$f:$path"
+        }
 
         _uiState.update { it.copy(selectedLibraryFids = current, excludedLibraryFids = excludedFids.toSet()) }
         hasLoadedLibrary = false
         if (_uiState.value.isLibraryMode) loadLibraryVideos()
+    }
+
+    /**
+     * 老版本留下的脏状态：库根落在另一个库根子树里（比如「动漫」和「动漫/镇魂街/第四季」都被勾了）。
+     * 这种重复库根会让同一批文件被扫两遍，界面上还显示成"勾选"。进到父级时顺手降级：
+     * 只摘掉多余的库根，不写排除、不删缓存 —— 父级本来就会递归扫到它，剧集和进度都不受影响。
+     */
+    private fun demoteRedundantLibraryRoots(childFids: List<String>) {
+        if (childFids.isEmpty()) return
+        val current = _uiState.value.selectedLibraryFids.toMutableSet()
+        var changed = false
+        childFids.forEach { child ->
+            // 已经被用户单独排除的子目录不要动：摘掉库根会把它变成纯排除项，剧集反而消失
+            if (excludedFids.contains(child)) return@forEach
+            if (current.remove(child)) {
+                libraryNames.remove(child)
+                changed = true
+            }
+        }
+        if (!changed) return
+        videoSettingsRepository.libraryFids = current.joinToString(",") { f -> "$f:${libraryNames[f] ?: ""}" }
+        _uiState.update { it.copy(selectedLibraryFids = current) }
+        hasLoadedLibrary = false
     }
 
     fun setMode(isLibraryMode: Boolean) {
@@ -885,8 +926,18 @@ class VideoScraperViewModel(
                     var cacheChanged = false
                     val invalidIds = scrapedCache.keys.filter { it !in validIds }
                     val hidden = mutableSetOf<String>()
+                    val excludedDirPaths = excludedPaths.values.toList()
                     invalidIds.forEach { id ->
                         val item = scrapedCache[id]
+                        // 用户主动排除的目录不算「网盘删除」：不记缺席，也不清缓存和进度。
+                        // 顺手清掉可能残留的缺席计数，取消排除后数据立刻回来、不用重刮。
+                        val itemPath = item
+                            ?.let { it.seriesPath.ifBlank { seriesPathKeyOf(it.cachedVideos) } }
+                            .orEmpty()
+                        if (LibrarySyncPolicy.isUnderExcludedPath(itemPath, excludedDirPaths)) {
+                            if (missMap.remove(id) != null) missChanged = true
+                            return@forEach
+                        }
                         item?.title?.takeIf { it.isNotBlank() }?.let { hidden.add(it) }
                         val decision = LibrarySyncPolicy.onMissing(missMap[id] ?: 0)
                         missChanged = true
@@ -968,7 +1019,10 @@ class VideoScraperViewModel(
                             backdropUrl = merged.backdropUrl, overview = merged.overview, rating = merged.rating,
                             seasonDetails = merged.seasonDetails, episodeTitles = merged.episodeTitles,
                             episodeStills = merged.episodeStills, seasonEpisodeTitles = merged.seasonEpisodeTitles,
-                            seasonEpisodeStills = merged.seasonEpisodeStills, groupName = merged.groupName,
+                            seasonEpisodeStills = merged.seasonEpisodeStills,
+                            // 分组名以本轮目录结构算出来的为准：老缓存里存的是早期命名下的 null，
+                            // 若继续用缓存值覆盖，这些剧永远进不了「系列其他影片」。其余字段仍按缓存，不动。
+                            groupName = series.groupName ?: merged.groupName,
                             isManuallyEdited = merged.isManuallyEdited
                         )
                     } else series
@@ -988,6 +1042,8 @@ class VideoScraperViewModel(
                         )
                         scrapedCache[baseSeries.id] = carry.copy(
                             seriesPath = pathKey,
+                            // 同样用实时分组名落盘：下一轮不用再靠"实时覆盖"救，存量数据自然自愈
+                            groupName = resultSeries.groupName,
                             fileListSignature = buildSeriesFingerprint(videosFixed),
                             cachedVideos = videosFixed
                         )
@@ -1089,21 +1145,37 @@ class VideoScraperViewModel(
 
             if (meaningfulPaths.isNotEmpty()) {
                 var lastPath = meaningfulPaths.last()
-                
-                if (lastPath.matches(Regex("^\\d+$")) && meaningfulPaths.size >= 2) {
+                val lastPathIsDigits = lastPath.matches(Regex("^\\d+$"))
+                if (lastPathIsDigits && meaningfulPaths.size >= 2) {
                     lastPath = meaningfulPaths[meaningfulPaths.size - 2]
                 }
+                val parentPath = if (meaningfulPaths.size >= 2) meaningfulPaths[meaningfulPaths.size - 2] else null
+                val strictSeason = VideoFileNameParser.isSeasonFolder(lastPath)
+                // 顶层分类（库根最外层，比如「动漫」）这一级永远不当季目录，
+                // 否则「/动漫/葬送的芙莉莲 第二季」会被归成「动漫 第2季」，整库混成一个系列
+                val parentIsTopLevel = parentPath != null && parentPath == meaningfulPaths.first()
+                // 宽松季识别：/镇魂街/镇魂街 S1(2016) 4K 这种季标记裹在剧名里的目录，
+                // 也要能和「第一季」那种干净命名归到同一部剧
+                val looseSeason = if (strictSeason || lastPathIsDigits || parentIsTopLevel) {
+                    null
+                } else {
+                    VideoFileNameParser.seasonMarkerOf(lastPath)
+                }
 
-                if (VideoFileNameParser.isSeasonFolder(lastPath)) {
+                if (strictSeason) {
                     folderSeason = parseSeasonFromFolder(lastPath)
                     val seasonStr = lastPath
-                    baseTitle = if (meaningfulPaths.size >= 2) meaningfulPaths[meaningfulPaths.size - 2] else meaningfulPaths.last()
-                    groupName = baseTitle 
-                    baseTitle = "$baseTitle $seasonStr" 
+                    baseTitle = parentPath ?: lastPath
+                    groupName = baseTitle
+                    baseTitle = "$baseTitle $seasonStr"
+                } else if (looseSeason != null && parentPath != null && !parentIsTopLevel) {
+                    folderSeason = looseSeason
+                    groupName = parentPath
+                    baseTitle = "$parentPath 第${looseSeason}季"
                 } else {
                     baseTitle = lastPath
-                    if (meaningfulPaths.size >= 2 && VideoFileNameParser.isSeasonFolder(meaningfulPaths[meaningfulPaths.size - 2])) {
-                        val seasonStr = meaningfulPaths[meaningfulPaths.size - 2]
+                    if (parentPath != null && VideoFileNameParser.isSeasonFolder(parentPath)) {
+                        val seasonStr = parentPath
                         folderSeason = parseSeasonFromFolder(seasonStr)
                         groupName = baseTitle
                         baseTitle = "$baseTitle $seasonStr"
@@ -1225,16 +1297,20 @@ class VideoScraperViewModel(
             val scrapedList = tasks.map { task ->
                 tmdbSemaphore.withPermit {
                     val series = task.series
-                    var searchTitle = series.originalParsedTitle
-                    if (series.groupName != null) searchTitle = series.groupName
+                    // 分组名有值就直接用（天然不带后缀）；万一没识别出来，标题里会带
+                    // 「第1季 / S1(2016) 4K」这类尾巴，拿去搜 TMDB 必然搜不到，统一剥成核心剧名再搜。
+                    val searchTitle = VideoSeasonTitle.queryOf(
+                        series.groupName ?: series.originalParsedTitle
+                    )
 
                     val match = searchTmdbWithFallback(searchTitle, series.year, apiKey, baseUrl)
                     if (match != null) {
-                        var finalTitle = match.title
-                        if (series.groupName != null && series.originalParsedTitle.contains("第")) {
-                            val suffix = series.originalParsedTitle.substringAfter(series.groupName).trim()
-                            if (suffix.isNotBlank() && !finalTitle.contains(suffix)) finalTitle = "$finalTitle $suffix"
-                        }
+                        // 标题 = TMDB 原名 + 目录的季后缀（" 第一季"）；后缀没了就只用原名
+                        var finalTitle = VideoSeasonTitle.withSeasonSuffix(
+                            baseTitle = match.title,
+                            originalTitle = series.originalParsedTitle,
+                            groupName = series.groupName
+                        )
                         if (finalTitle.matches(Regex("^[a-zA-Z0-9\\s\\p{Punct}]+$")) && searchTitle.any { it.code > 127 }) finalTitle = searchTitle
                         
                         var finalCategory = series.category
@@ -1705,7 +1781,19 @@ class VideoScraperViewModel(
     ) {
         val apiKey = _uiState.value.tmdbApiKey
         val baseUrl = _uiState.value.tmdbBaseUrl
-        val oldTitle = _uiState.value.seriesList.find { it.id == seriesId }?.title
+        val targetSeries = _uiState.value.seriesList.find { it.id == seriesId }
+        val oldTitle = targetSeries?.title
+
+        // 选中 TMDB 结果时，标题会被 TMDB 原名整个覆盖，季标记必须自动补回：
+        // 后缀从目录聚合出来的原始标题里取（"镇魂街 第一季" → " 第一季"），
+        // 用户搜索时不用先删、保存后也不用再加。
+        val resolvedTitle = if (result != null) {
+            VideoSeasonTitle.withSeasonSuffix(
+                baseTitle = result.title,
+                originalTitle = targetSeries?.originalParsedTitle.orEmpty(),
+                groupName = targetSeries?.groupName
+            )
+        } else newTitle
 
         val currentList = _uiState.value.seriesList.map {
             if (it.id == seriesId) {
@@ -1716,7 +1804,7 @@ class VideoScraperViewModel(
                 } else it.videos
 
                 it.copy(
-                    title = result?.title ?: newTitle, 
+                    title = resolvedTitle,
                     posterUrl = customPoster ?: result?.posterUrl ?: it.posterUrl,
                     backdropUrl = customBackdrop ?: result?.backdropUrl ?: it.backdropUrl,
                     overview = result?.overview ?: it.overview, 
@@ -1852,7 +1940,8 @@ class VideoScraperViewModel(
             episodeStills = series.episodeStills,
             seasonEpisodeTitles = series.seasonEpisodeTitles,
             seasonEpisodeStills = series.seasonEpisodeStills,
-            groupName = series.groupName,
+            // 手改保存也写实时分组名，别让一次手动刮削又把系列分组固化成空
+            groupName = series.groupName ?: old?.groupName,
             isManuallyEdited = true,
             fileListSignature = buildSeriesFingerprint(series.videos),
             cachedVideos = series.videos,
@@ -2335,7 +2424,24 @@ class VideoScraperViewModel(
             }
         }
         
-        _uiState.update { it.copy(currentFid = fid, errorMsg = null) }
+        // 当前目录处在哪一层库结构里：从最深的祖先开始找第一个"库根或已排除"的目录。
+        // 这样既能判断"能不能排除子项"，也能识别"父级已被排除"的灰态。
+        val chain = pathHistory.toList() + fid
+        val selectedNow = _uiState.value.selectedLibraryFids
+        val deepest = chain.lastOrNull { selectedNow.contains(it) || excludedFids.contains(it) }
+        val folderState = when {
+            deepest == null -> 0
+            selectedNow.contains(deepest) -> 1
+            else -> 2
+        }
+
+        _uiState.update {
+            it.copy(
+                currentFid = fid,
+                errorMsg = null,
+                currentFolderLibraryState = folderState,
+            )
+        }
 
         viewModelScope.launch {
             try {
@@ -2365,6 +2471,10 @@ class VideoScraperViewModel(
                             }
                         }
                         _uiState.update { it.copy(fileList = files) }
+                        // 父级已经是库根，却还有子目录被单独勾成库根 → 历史脏数据，进目录时静默降级
+                        if (folderState == 1) {
+                            demoteRedundantLibraryRoots(files.filter { it.isFolder }.map { it.fid })
+                        }
                     } else {
                         _uiState.update { it.copy(errorMsg = "获取失败，Cookie 可能已过期") }
                     }
@@ -2397,6 +2507,12 @@ data class VideoUiState(
     val isLibraryMode: Boolean = true,
     val selectedLibraryFids: Set<String> = emptySet(),
     val excludedLibraryFids: Set<String> = emptySet(),
+    /**
+     * 当前浏览目录相对库根的位置，决定点方框的含义：
+     * 0 不在任何库根子树内（点 = 加为库根）；1 在已选库根内（点 = 单独排除）；
+     * 2 在已被排除的子树里（父级已排除，子项不可单独操作）。
+     */
+    val currentFolderLibraryState: Int = 0,
     val seriesList: List<MediaSeries> = emptyList(),
     val currentSeries: MediaSeries? = null,
     val playUrl: String? = null,

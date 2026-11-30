@@ -120,7 +120,6 @@ import io.legado.app.ui.book.readaloud.player.ReadAloudPlayerViewModel
 import io.legado.app.ui.main.bookshelf.BookshelfCoverPreloader
 import io.legado.app.ui.main.video.VideoScraperViewModel
 import io.legado.app.ui.theme.LocalAppUiConfiguration
-import io.legado.app.ui.welcome.WelcomeActivity
 import io.legado.app.ui.widget.components.privacy.PrivateAppStartGate
 import io.legado.app.utils.LogUtils
 import io.legado.app.utils.eventBus.FlowEventBus
@@ -524,7 +523,23 @@ open class MainActivity : BaseComposeActivity(), AudioPlay.CallBack {
         sheet?.let { data -> MarkdownSheet(show = true, title = data.title, content = data.content, onDismissRequest = { textSheetFlow.value = null; data.onDismiss?.invoke() }) }
     }
 
-    private fun checkStartupRoute(): Boolean = if (LocalConfig.isFirstOpenApp) { startActivity<WelcomeActivity>(); finish(); true } else false
+    /**
+     * 首启不再插入引导页：原来会先把 MainActivity finish 掉再跳 WelcomeActivity，
+     * 用户就看到「引导页 → 启动页 → 主页」闪两次。
+     * 现在首启直接进主页，启动画面只走一次。
+     * 协议全文与设置入口都保留（关于 → 用户隐私与协议）；privacyPolicyOk 放后台补记，
+     * 避免在主线程 runBlocking 写 DataStore 拖慢启动、甚至拖出 ANR。
+     */
+    private fun checkStartupRoute(): Boolean {
+        if (!LocalConfig.isFirstOpenApp) return false
+        Thread {
+            runCatching { LocalConfig.privacyPolicyOk = true }
+        }.apply {
+            isDaemon = true
+            start()
+        }
+        return false
+    }
     private fun checkUpdateOnStart() { AppUpdateGitHub.check(lifecycleScope).onSuccess { showDialogFragment(UpdateDialog(it)) } }
     private suspend fun upVersion() = suspendCoroutine<Unit?> { block ->
         if (LocalConfig.versionCode == appInfo.versionCode) { block.resume(null); return@suspendCoroutine }

@@ -170,6 +170,7 @@ import coil3.compose.AsyncImage
 import io.legado.app.data.repository.VideoSettingsRepository
 import io.legado.app.help.video.AutoAdvancePolicy
 import io.legado.app.help.video.VideoCacheManager
+import io.legado.app.help.video.VideoSeasonTitle
 import io.legado.app.help.video.introoutro.EpisodeAudioCapture
 import io.legado.app.help.BackupToastGate
 import io.legado.app.help.storage.Backup
@@ -349,10 +350,13 @@ fun VideoLibraryScreen(modifier: Modifier = Modifier, viewModel: VideoScraperVie
 
                             if (file.isFolder) {
                                 val isExplicitlySelected = uiState.selectedLibraryFids.contains(file.fid)
-                                val isParentSelected = uiState.selectedLibraryFids.contains(uiState.currentFid)
                                 val isExcluded = uiState.excludedLibraryFids.contains(file.fid)
+                                // 0=不在库内（点=加入库根） 1=在库根内（点=单独排除） 2=父级已排除（只读）
+                                val folderState = uiState.currentFolderLibraryState
+                                val editable = folderState != 2 || isExcluded
 
                                 IconButton(
+                                    enabled = editable,
                                     onClick = {
                                         val fullPath = (viewModel.browsePath + file.name).joinToString("/")
                                         viewModel.toggleLibrary(file.fid, fullPath)
@@ -362,17 +366,21 @@ fun VideoLibraryScreen(modifier: Modifier = Modifier, viewModel: VideoScraperVie
                                         modifier = Modifier
                                             .size(24.dp)
                                             .clip(RoundedCornerShape(4.dp))
-                                            .background(if (isExplicitlySelected || (isParentSelected && !isExcluded)) Color(0xFF333333) else Color.Transparent)
+                                            .background(if (isExplicitlySelected) Color(0xFF333333) else Color.Transparent)
                                             .border(
                                                 width = 1.dp,
-                                                color = if (isExcluded || isExplicitlySelected || isParentSelected) Color(0xFF666666) else Color.LightGray,
+                                                color = when {
+                                                    isExcluded || isExplicitlySelected -> Color(0xFF666666)
+                                                    folderState == 2 -> Color(0xFFE0E0E0)
+                                                    else -> Color.LightGray
+                                                },
                                                 shape = RoundedCornerShape(4.dp)
                                             ),
                                         contentAlignment = Alignment.Center
                                     ) {
                                         if (isExcluded) {
-                                            Icon(Icons.Default.Block, contentDescription = "已单独排除", tint = Color(0xFF666666), modifier = Modifier.size(16.dp))
-                                        } else if (isExplicitlySelected || isParentSelected) {
+                                            Icon(Icons.Default.Block, contentDescription = "已排除，不显示", tint = Color(0xFF666666), modifier = Modifier.size(16.dp))
+                                        } else if (isExplicitlySelected) {
                                             Icon(Icons.Default.Check, contentDescription = "已包含", tint = Color.White, modifier = Modifier.size(16.dp))
                                         }
                                     }
@@ -845,6 +853,8 @@ fun CategoryOrderDialog(uiState: VideoUiState, viewModel: VideoScraperViewModel,
 private fun ManualScrapeDialog(series: MediaSeries, viewModel: VideoScraperViewModel, onDismiss: () -> Unit) {
     var searchKeyword by remember { mutableStateOf(series.title) }
     var categoryInput by remember { mutableStateOf(series.category) }
+    // 名称框仍显示完整标题（含「第一季」），但真正发给 TMDB 的是剥掉季标记/年份/画质的核心名
+    val searchQuery = remember(searchKeyword) { VideoSeasonTitle.queryOf(searchKeyword) }
 
     var currentStep by remember { mutableIntStateOf(0) }
     var searchResults by remember { mutableStateOf<List<TmdbSearchResult>?>(null) }
@@ -892,10 +902,18 @@ private fun ManualScrapeDialog(series: MediaSeries, viewModel: VideoScraperViewM
                                 AppText("名称：", modifier = Modifier.width(50.dp))
                                 OutlinedTextField(value = searchKeyword, onValueChange = { searchKeyword = it }, modifier = Modifier.weight(1f), singleLine = true)
                                 Button(
-                                    onClick = { viewModel.searchTmdbManually(searchKeyword) { searchResults = it } },
+                                    onClick = { viewModel.searchTmdbManually(searchQuery.ifBlank { searchKeyword }) { searchResults = it } },
                                     modifier = Modifier.padding(start = 8.dp),
                                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF333333))
                                 ) { AppText("搜索", color = Color.White) }
+                            }
+                            if (searchQuery.isNotBlank() && searchQuery != searchKeyword.trim()) {
+                                AppText(
+                                    text = "将搜索：$searchQuery",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color.Gray,
+                                    modifier = Modifier.padding(start = 50.dp, bottom = 8.dp)
+                                )
                             }
                             HorizontalDivider(modifier = Modifier.padding(bottom = 12.dp))
 

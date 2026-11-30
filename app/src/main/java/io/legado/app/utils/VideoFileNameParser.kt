@@ -19,6 +19,44 @@ object VideoFileNameParser {
                lower.matches(Regex("s\\d{1,2}"))
     }
 
+    /**
+     * 宽松识别目录名里的季号：「镇魂街 S1(2016) 4K」「Season 2 1080p」「第二季」都算，
+     * 而 isSeasonFolder 只认整串就是季标记的那种干净写法。
+     * 同一个剧的季度目录命名不统一时（有的叫「第一季」、有的叫「镇魂街 S1(2016) 4K」），
+     * 靠它才能把它们归到同一个系列里。
+     */
+    fun seasonMarkerOf(folderName: String): Int? {
+        val lower = folderName.lowercase()
+        Regex("第\\s*([0-9]+|[一二三四五六七八九十]+)\\s*季").find(lower)?.let { m ->
+            cnNumberToInt(m.groupValues[1])?.let { return it }
+        }
+        Regex("season\\s*(\\d{1,2})").find(lower)?.let { m ->
+            m.groupValues[1].toIntOrNull()?.let { return it }
+        }
+        // s1 / s01：前后要有边界，避免把 US、S.W.A.T.、1080p 这类当成季
+        Regex("(?<![a-z0-9])s(\\d{1,2})(?![0-9])").find(lower)?.let { m ->
+            m.groupValues[1].toIntOrNull()?.let { return it }
+        }
+        return null
+    }
+
+    private fun cnNumberToInt(raw: String): Int? {
+        raw.toIntOrNull()?.let { return it }
+        if (raw.isEmpty()) return null
+        val digit = mapOf(
+            '一' to 1, '二' to 2, '三' to 3, '四' to 4, '五' to 5,
+            '六' to 6, '七' to 7, '八' to 8, '九' to 9
+        )
+        if (raw == "十") return 10
+        val idx = raw.indexOf('十')
+        if (idx >= 0) {
+            val tens = if (idx == 0) 1 else digit[raw[0]] ?: return null
+            val ones = if (idx == raw.lastIndex) 0 else digit[raw.last()] ?: return null
+            return tens * 10 + ones
+        }
+        return digit[raw.last()]
+    }
+
     fun parse(fileName: String, parentFolder: String? = null): ParsedVideoName {
         val lowerName = fileName.lowercase()
         val isVideo = videoExts.any { lowerName.endsWith(it) }
