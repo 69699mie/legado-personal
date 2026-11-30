@@ -135,4 +135,25 @@ class IntroOutroDetectorTest {
         // 很短的集（4 分钟）按 1/4 时长收紧
         assertEquals(false, IntroOutroDetector.isPlausibleIntro(80_000L, 240_000L))
     }
+
+    @Test
+    fun `outro consensus compares distance from episode end not absolute time`() {
+        // 两集时长差 200 秒：片尾都在“距结尾 100 秒”处，绝对 startMs 差 200 秒
+        val shorter = IntroOutroDetector.Segment(
+            1_100_000, 1_130_000, 0.9f, "a", timelineEndMs = 1_200_000,
+        )
+        val longer = IntroOutroDetector.Segment(
+            1_300_000, 1_330_000, 0.85f, "b", timelineEndMs = 1_400_000,
+        )
+        assertNull(IntroOutroDetector.consensus(listOf(shorter, longer)))
+        val out = IntroOutroDetector.consensus(
+            listOf(shorter, longer),
+            byDistanceFromEnd = true,
+            outputEndMs = 1_200_000,
+        )
+        assertNotNull(out)
+        assertEquals(2, out!!.second)
+        assertEquals(1_100_000L, out.first.startMs)
+        assertEquals(1_130_000L, out.first.endMs)
+    }
 }

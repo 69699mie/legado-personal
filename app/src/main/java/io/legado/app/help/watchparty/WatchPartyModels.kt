@@ -74,6 +74,12 @@ data class WatchPartyState(
     val connected: Boolean = false,
     val connecting: Boolean = false,
     val error: String? = null,
+    /** 加入申请被房主拒绝：保留房间信息，允许用户重新申请，不自动再敲门 */
+    val rejected: Boolean = false,
+    /** 断线重连次数；>0 时“一起看”面板状态行显示“重连中…（第 N 次）”，播放页不显示任何提示 */
+    val reconnectAttempt: Int = 0,
+    /** 本次断线开始时间，用于超过 30 秒提示可退出重进 */
+    val disconnectedAt: Long = 0L,
     val myId: String = "",
     val myName: String = "",
     val members: List<PartyMember> = emptyList(),

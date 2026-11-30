@@ -75,13 +75,14 @@ object EpisodeAudioCapture : TeeAudioProcessor.AudioBufferSink, KoinComponent {
 
     val enabled: Boolean get() = runCatching { repo.autoIntroOutroEnabled }.getOrDefault(false)
 
-    /** 进入某一集时调用；同一集重复调用无副作用。 */
+    /** 进入某一集时调用；同一集重复调用无副作用。
+     *  即使开关已经关掉，也要先把上一集结算掉，否则上一集的样本会被下一集复用。 */
     fun begin(fid: String, title: String, season: Int, episode: Int) {
-        if (!enabled || fid.isBlank()) return
         synchronized(lock) {
             if (this.fid == fid) return
         }
         finish()
+        if (!enabled || fid.isBlank()) return
         synchronized(lock) {
             this.fid = fid
             this.title = title
@@ -332,7 +333,12 @@ object EpisodeAudioCapture : TeeAudioProcessor.AudioBufferSink, KoinComponent {
             }
 
             val introConsensus = IntroOutroDetector.consensus(intros)
-            val outroConsensus = IntroOutroDetector.consensus(outros)
+            val outroConsensus = IntroOutroDetector.consensus(
+                outros,
+                // 片尾按“距结尾”聚类：各集绝对时长不同，直接比 startMs 永远凑不齐两票
+                byDistanceFromEnd = true,
+                outputEndMs = snapshot.durationMs,
+            )
             // 两两比对补齐：IntroSkipper 就是“任意两集对上就算”，不强制凑够两票。
             // 我们保留一层质量门槛（相似度够高、起点贴近开头、长度在片头区间内），
             // 这样单对匹配也能落库，网速烂导致凑不齐票时仍然学得到。
@@ -360,12 +366,13 @@ object EpisodeAudioCapture : TeeAudioProcessor.AudioBufferSink, KoinComponent {
 
             val epKey = "${snapshot.title}|S${snapshot.season}|E${snapshot.episode}|${snapshot.fid}"
             val votes = maxOf(introConsensus?.second ?: 0, outroConsensus?.second ?: 0)
-            val confidence = if (votes > 0) {
-                (votes / maxOf(2, refs.size).toDouble())
-                    .coerceIn(EpisodeIntroOutroStore.MIN_AUTO_CONFIDENCE, 1.0)
-            } else {
-                EpisodeIntroOutroStore.MIN_AUTO_CONFIDENCE
-            }
+            // 真实票数比：2 集对上 1 集就是 50%，不再人为抬到 0.6；单对匹配用相似度本身
+            val singleScore = maxOf(singleIntro?.score ?: 0f, singleOutro?.score ?: 0f)
+            val confidence = when {
+                votes > 0 -> votes / maxOf(1, refs.size).toDouble()
+                singleScore > 0f -> singleScore.toDouble()
+                else -> EpisodeIntroOutroStore.MIN_AUTO_CONFIDENCE
+            }.coerceIn(0.0, 1.0)
             // 边界精修：片头末尾通常接一段静音，把"匹配段的结尾"对齐到这段静音的开头。
             // TorBox/IntroSkipper 都用这一手防"片头结束点被拉长到正片里"。
             val autoIntroEnd = (introConsensus?.first ?: singleIntro)?.let {
@@ -374,19 +381,36 @@ object EpisodeAudioCapture : TeeAudioProcessor.AudioBufferSink, KoinComponent {
             val autoOutroStart = outroConsensus?.first?.startMs ?: singleOutro?.startMs
 
             // 手动优先（逐字段）：用户亲手设过的那一项永远不动，只有空着的那一项才允许自动补
-            val existing = EpisodeIntroOutroStore.read(repo, snapshot.fid)
+            val existing = EpisodeIntroOutroStore.read(repo, snapshot.fid, epKey)
             val manualIntro = existing?.introSource == EpisodeIntroOutroStore.SOURCE_MANUAL &&
                 (existing.introEndMs > 0L)
             val manualOutro = existing?.outroSource == EpisodeIntroOutroStore.SOURCE_MANUAL &&
                 (existing.outroStartMs > 0L)
-            val finalIntro = if (manualIntro) existing!!.introEndMs else (autoIntroEnd ?: existing?.introEndMs ?: 0L)
-            val finalOutro = if (manualOutro) existing!!.outroStartMs else (autoOutroStart ?: existing?.outroStartMs ?: 0L)
+            // 自动结果不是每次都推翻旧的：差 30 秒以内保留旧值，避免每次重看都轻微漂移；
+            // 差得离谱（>30 秒）或旧值本身不够稳时才换新。
+            val oldIntro = existing?.introEndMs ?: 0L
+            val oldOutro = existing?.outroStartMs ?: 0L
+            val oldConf = existing?.confidence ?: 0.0
+            val acceptAutoIntro = autoIntroEnd != null && (
+                oldIntro <= 0L || abs(autoIntroEnd - oldIntro) > 30_000L ||
+                    oldConf < EpisodeIntroOutroStore.MIN_AUTO_CONFIDENCE
+                )
+            val acceptAutoOutro = autoOutroStart != null && (
+                oldOutro <= 0L || abs(autoOutroStart - oldOutro) > 30_000L ||
+                    oldConf < EpisodeIntroOutroStore.MIN_AUTO_CONFIDENCE
+                )
+            val finalIntro = if (manualIntro) existing!!.introEndMs
+            else if (acceptAutoIntro) autoIntroEnd!!
+            else oldIntro
+            val finalOutro = if (manualOutro) existing!!.outroStartMs
+            else if (acceptAutoOutro) autoOutroStart!!
+            else oldOutro
             if (finalIntro <= 0L && finalOutro <= 0L) return
             val introSrc = if (manualIntro) EpisodeIntroOutroStore.SOURCE_MANUAL
-            else if (autoIntroEnd != null) EpisodeIntroOutroStore.SOURCE_AUTO
+            else if (acceptAutoIntro) EpisodeIntroOutroStore.SOURCE_AUTO
             else existing?.introSource ?: EpisodeIntroOutroStore.SOURCE_AUTO
             val outroSrc = if (manualOutro) EpisodeIntroOutroStore.SOURCE_MANUAL
-            else if (autoOutroStart != null) EpisodeIntroOutroStore.SOURCE_AUTO
+            else if (acceptAutoOutro) EpisodeIntroOutroStore.SOURCE_AUTO
             else existing?.outroSource ?: EpisodeIntroOutroStore.SOURCE_AUTO
 
             EpisodeIntroOutroStore.write(
@@ -463,6 +487,21 @@ object EpisodeAudioCapture : TeeAudioProcessor.AudioBufferSink, KoinComponent {
         return EpisodeFeatureProfile(stepMs, windowStartMs + start.toLong() * stepMs, out)
     }
 
+    /** 短空洞用上一帧补齐；连续缺失超过 [gap] 格就断开，避免把两段无关音频硬拼成一段。 */
+    private fun fillShortGaps(buckets: Array<FloatArray?>, gap: Int) {
+        var lastPresent = -1
+        var prev: FloatArray? = null
+        for (i in buckets.indices) {
+            val b = buckets[i]
+            if (b != null) {
+                lastPresent = i
+                prev = b
+            } else if (prev != null && lastPresent >= 0 && i - lastPresent <= gap) {
+                buckets[i] = prev
+            }
+        }
+    }
+
     private fun median(values: List<Float>): Float {        if (values.isEmpty()) return 0f
         val sorted = values.sorted()
         val mid = sorted.size / 2
@@ -495,27 +534,24 @@ object EpisodeAudioCapture : TeeAudioProcessor.AudioBufferSink, KoinComponent {
             if (idx in 0 until count) buckets[idx] = f.chroma
         }
 
+        // 网速抖动会漏采几秒：短空洞用上一帧补齐，head/tail 都按同一条规矩，
+        // 否则片尾窗口一遇空洞就整段作废（用户反馈「片尾永远学不到」）。
+        val gap = (GAP_TOLERANCE_MS / stepMs).toInt().coerceAtLeast(1)
+        fillShortGaps(buckets, gap)
+
         // 开头窗口要的是"最早那段"而不是"最长那段"：中间卡顿留下的空洞会把 0..30s 这段切断，
         // 若按最长选，会挑到 100s 之后的段，再被"必须靠近开头"的规则整段丢掉，导致永远学不到片头。
-        // 允许容忍几秒的空洞（网速不稳时音频会断一会儿），空洞用上一帧补齐，保证时间轴连续。
         if (preferEarliest) {
-            val gap = (GAP_TOLERANCE_MS / stepMs).toInt().coerceAtLeast(1)
             var runStart = -1
             var lastPresent = -1
-            var prev: FloatArray? = null
             for (i in 0 until count) {
-                val b = buckets[i]
-                if (b != null) {
+                if (buckets[i] != null) {
                     if (runStart >= 0 && i - lastPresent > gap) {
                         closeRun(buckets, runStart, lastPresent, stepMs, windowStartMs)?.let { return it }
                         runStart = -1
                     }
                     if (runStart < 0) runStart = i
                     lastPresent = i
-                    prev = b
-                } else if (prev != null && lastPresent >= 0 && i - lastPresent <= gap) {
-                    // 短暂断采（网速抖动）用上一帧补齐，超过容忍值就不再补，避免拼出假音频
-                    buckets[i] = prev
                 }
             }
             if (runStart >= 0) {

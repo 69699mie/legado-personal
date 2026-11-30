@@ -107,6 +107,8 @@ android {
             signingConfig = signingConfigs.getByName("myConfig")
             manifestPlaceholders["app_name"] = "@string/app_name"
             buildConfigField("boolean", "TEST_HOOKS", "true")
+            // 验证包要能用 run-as 取应用数据，做双机回归；正式 release 不受影响
+            isDebuggable = true
             isMinifyEnabled = true
             isShrinkResources = true
             versionNameSuffix = "-hooktest"

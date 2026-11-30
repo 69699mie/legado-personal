@@ -64,7 +64,9 @@ object AutoAdvancePolicy {
         return when (trigger) {
             Trigger.WARNING -> {
                 if (!hasOutro) return Decision.None
-                val warningPos = (state.outroStartMs - WARNING_LEAD_MS).coerceAtLeast(0L)
+                // 片尾点距结尾不足 6 秒时不提示：warningPos 会算成 0，一开播就弹「即将跳过片尾」
+                if (state.outroStartMs <= WARNING_LEAD_MS) return Decision.None
+                val warningPos = state.outroStartMs - WARNING_LEAD_MS
                 if (state.positionMs < warningPos) return Decision.None
                 if (state.warningFid == loaded) return Decision.None
                 Decision.Warn(isLast)

@@ -8,6 +8,8 @@ import androidx.lifecycle.viewModelScope
 import io.legado.app.data.dao.VideoScrapedDao
 import io.legado.app.data.entities.VideoScrapedEntity
 import io.legado.app.data.repository.VideoSettingsRepository
+import io.legado.app.help.video.introoutro.EpisodeAudioCapture
+import io.legado.app.help.video.introoutro.EpisodeAudioStore
 import io.legado.app.help.video.introoutro.EpisodeIntroOutro
 import io.legado.app.help.video.introoutro.EpisodeIntroOutroStore
 import io.legado.app.help.video.LibrarySyncPolicy
@@ -429,6 +431,8 @@ class VideoScraperViewModel(
         runCatching {
             EpisodeIntroOutroStore.purgeSeries(videoSettingsRepository, seriesTitle, fids)
         }
+        // 学习特征：删剧时一并清掉，别让旧剧的音频窗口继续占空间
+        runCatching { EpisodeAudioStore.removeSeries(seriesTitle) }
         // 最近观看
         runCatching {
             val arr = JSONArray(videoSettingsRepository.recentWatchedVideos)
@@ -786,7 +790,18 @@ class VideoScraperViewModel(
             return
         }
 
-        _uiState.update { it.copy(errorMsg = null, isLoading = true, syncMessage = null) }
+        _uiState.update {
+            it.copy(
+                errorMsg = null,
+                isLoading = true,
+                syncMessage = null,
+                scanDone = 0,
+                // 先按“目录数 + 已知剧数”估一个分母：拉目录阶段也有进度可走，不会长时间停在 0
+                scanTotal = (libs.size + scrapedCache.size).coerceAtLeast(libs.size),
+                scanLabel = "",
+                scanFinishedAt = 0L,
+            )
+        }
         if (io.legado.app.BuildConfig.TEST_HOOKS) {
             android.util.Log.d("LibScan", "start libs=${libs.size} cached=${scrapedCache.size}")
         }
@@ -796,7 +811,7 @@ class VideoScraperViewModel(
                 val allVideos = mutableListOf<QuarkFile>()
                 val loadedOkFids = mutableSetOf<String>()
                 withContext(Dispatchers.IO) {
-                    for (fid in libs) {
+                    libs.forEachIndexed { index, fid ->
                         val folderName = libraryNames[fid] ?: ""
                         val initialPath = if (folderName.isNotBlank()) folderName.split("/") else emptyList()
                         val sizeBefore = allVideos.size
@@ -805,17 +820,38 @@ class VideoScraperViewModel(
                         else if (allVideos.size > sizeBefore) {
                             // 部分成功：仍算不可信，本轮不做删除判定
                         }
+                        _uiState.update {
+                            it.copy(
+                                scanDone = index + 1,
+                                scanLabel = folderName.ifBlank { "第 ${index + 1} 个文件夹" },
+                            )
+                        }
                     }
                 }
                 val uniqueVideos = allVideos.distinctBy { it.fid }
 
                 // 🌟 核心修复：防空结果误清空缓存
                 if (uniqueVideos.isEmpty() && scrapedCache.isNotEmpty()) {
-                    _uiState.update { it.copy(isLoading = false, isScraping = false, errorMsg = "网络异常：未获取到文件，已保留本地缓存") }
+                    _uiState.update {
+                        it.copy(
+                            isLoading = false,
+                            isScraping = false,
+                            errorMsg = "网络异常：未获取到文件，已保留本地缓存",
+                            scanFinishedAt = System.currentTimeMillis(),
+                        )
+                    }
                     return@launch
                 }
 
                 val groupedSeries = aggregateToSeries(uniqueVideos)
+                // 目录已经读完：分母改成“目录 + 实际剧数”，进度从这一格开始按剧推进
+                _uiState.update {
+                    it.copy(
+                        scanTotal = (libs.size + groupedSeries.size).coerceAtLeast(1),
+                        scanDone = libs.size,
+                        scanLabel = if (groupedSeries.isEmpty()) "" else "整理剧集",
+                    )
+                }
 
                 // ===== 旧缓存迁移：旧条目没有 seriesPath 时，用 cachedVideos 反推路径或按标题认领，
                 // 认领后只补 seriesPath 字段，已刮的标题/海报/简介/手改标记全部保留，不触发重刮 =====
@@ -873,7 +909,13 @@ class VideoScraperViewModel(
 
                 val tasks = mutableListOf<ScrapeTask>()
 
-                val finalSeriesList = groupedSeries.map { baseSeries ->
+                val finalSeriesList = groupedSeries.mapIndexed { seriesIndex, baseSeries ->
+                    _uiState.update {
+                        it.copy(
+                            scanDone = libs.size + seriesIndex,
+                            scanLabel = baseSeries.title,
+                        )
+                    }
                     val pathKey = if (baseSeries.videos.isEmpty()) "" else seriesPathKeyOf(baseSeries.videos)
                     var cached = scrapedCache[baseSeries.id]
 
@@ -957,7 +999,17 @@ class VideoScraperViewModel(
                     resultSeries
                 }.sortedWith(compareBy(pinyinCollator) { it.title })
 
-                _uiState.update { it.copy(seriesList = finalSeriesList) }
+                _uiState.update {
+                    it.copy(
+                        seriesList = finalSeriesList,
+                        scanDone = (libs.size + finalSeriesList.size).coerceAtLeast(1),
+                        scanTotal = (libs.size + finalSeriesList.size).coerceAtLeast(1),
+                        scanLabel = "",
+                        scanFinishedAt = System.currentTimeMillis(),
+                    )
+                }
+                // 影视库是“在用”的唯一权威来源：同步给学习特征清理器，删剧/改名后才能放心回收
+                runCatching { EpisodeAudioStore.updateActiveTitles(finalSeriesList.map { it.title }.toSet()) }
                 
                 val syncMsg = when {
                     hiddenTitles.isNotEmpty() -> "已同步：" + hiddenTitles.size + " 部已从网盘删除" +
@@ -984,7 +1036,14 @@ class VideoScraperViewModel(
                 }
 
             } catch (e: Exception) {
-                _uiState.update { it.copy(isLoading = false, isScraping = false, errorMsg = "扫描异常: ${e.message}") }
+                _uiState.update {
+                    it.copy(
+                        isLoading = false,
+                        isScraping = false,
+                        errorMsg = "扫描异常: ${e.message}",
+                        scanFinishedAt = System.currentTimeMillis(),
+                    )
+                }
             } finally {
                 lastLibraryScanAt = System.currentTimeMillis()
                 libraryScanRunning.set(false)
@@ -1337,7 +1396,13 @@ class VideoScraperViewModel(
                 } else null
 
                 hasLoadedLibrary = true
-                _uiState.update { it.copy(isLoading = false, isScraping = false, seriesList = currentList, currentSeries = newCurrent) }
+                _uiState.update { it.copy(
+                    isLoading = false,
+                    isScraping = false,
+                    seriesList = currentList,
+                    currentSeries = newCurrent,
+                    syncMessage = "已同步：${scrapedList.size} 部海报已更新",
+                ) }
                 
                 handlePendingPlayRequest()
             }
@@ -1640,6 +1705,7 @@ class VideoScraperViewModel(
     ) {
         val apiKey = _uiState.value.tmdbApiKey
         val baseUrl = _uiState.value.tmdbBaseUrl
+        val oldTitle = _uiState.value.seriesList.find { it.id == seriesId }?.title
 
         val currentList = _uiState.value.seriesList.map {
             if (it.id == seriesId) {
@@ -1669,6 +1735,18 @@ class VideoScraperViewModel(
 
         val updatedSeries = currentList.find { it.id == seriesId }
         if (updatedSeries == null) return
+
+        // 改名后旧标题的学习特征/片头片尾不能继续挂在那儿：立刻按旧标题清掉
+        if (!oldTitle.isNullOrBlank() && oldTitle != updatedSeries.title) {
+            runCatching { EpisodeAudioStore.removeSeries(oldTitle) }
+            runCatching {
+                EpisodeIntroOutroStore.purgeSeries(
+                    videoSettingsRepository,
+                    oldTitle,
+                    updatedSeries.videos.map { it.fid },
+                )
+            }
+        }
 
         saveManualScrapeBasic(updatedSeries)
 
@@ -2160,23 +2238,30 @@ class VideoScraperViewModel(
         return Pair(0, 0)
     }
 
-    fun saveIntroOutro(seriesTitle: String, season: Int, intro: Int, outro: Int) {
-        try {
-            val json = JSONObject(videoSettingsRepository.introOutroData)
-            val key = "${seriesTitle}_S$season"
-            json.put(key, JSONObject().apply { put("intro", intro); put("outro", outro) })
-            videoSettingsRepository.introOutroData = json.toString()
-        } catch (e: Exception) {}
-    }
-
     fun setAutoIntroOutro(enabled: Boolean) {
         videoSettingsRepository.autoIntroOutroEnabled = enabled
+        // 关开关先把正在看的这一集结算掉，避免把下一集的声音记到上一集头上
+        if (!enabled) runCatching { EpisodeAudioCapture.finish() }
         _uiState.update { it.copy(autoIntroOutro = enabled) }
     }
 
     /** 读该集自己的片头/片尾（绝对毫秒）。没有集级记录返回 null，由调用方回退到季级设置。 */
-    fun getEpisodeIntroOutro(fid: String): EpisodeIntroOutro? =
-        EpisodeIntroOutroStore.read(videoSettingsRepository, fid)
+    fun getEpisodeIntroOutro(fid: String, episodeKey: String? = null): EpisodeIntroOutro? =
+        EpisodeIntroOutroStore.read(videoSettingsRepository, fid, episodeKey)
+
+    /** 长按清空：清当前剧当前季所有集的某一项，另一项保留，不跨季。 */
+    fun clearSeasonIntroOutro(seriesTitle: String, season: Int, clearIntro: Boolean): Int =
+        EpisodeIntroOutroStore.clearSeasonField(
+            repo = videoSettingsRepository,
+            title = seriesTitle,
+            season = season,
+            clearIntro = clearIntro,
+        )
+
+    /** 删剧/改名时清掉这部剧的学习特征，避免旧标题/旧 fid 长期占空间。 */
+    fun purgeSeriesLearningCache(seriesTitle: String) {
+        runCatching { EpisodeAudioStore.removeSeries(seriesTitle) }
+    }
 
     /** 写该集的片头/片尾（绝对毫秒）。两项都 <=0 时删除该集记录。 */
     fun saveEpisodeIntroOutro(
@@ -2324,6 +2409,12 @@ data class VideoUiState(
     val bannerLogic: String = "智能推荐",
     val categoryOrder: String = "最近观看,剧集,电影,动漫,综艺",
     val autoIntroOutro: Boolean = false,
+    /** 本轮扫描进度：done/total 用于刷新按钮外圈圆环，label 是当前文件夹或剧名 */
+    val scanDone: Int = 0,
+    val scanTotal: Int = 0,
+    val scanLabel: String = "",
+    /** 上次扫描完成的时间：界面用它短暂显示 ✓，随后回到静止的刷新图标 */
+    val scanFinishedAt: Long = 0L,
     /** 本轮扫描结果提示：已同步 / 删了几部 / 正在刮削 */
     val syncMessage: String? = null,
     /** 本轮扫描确认已从网盘消失的剧名：先从界面隐藏，下一轮仍缺失才清缓存和进度 */

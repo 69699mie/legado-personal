@@ -44,9 +44,9 @@ class VideoSettingsRepository(context: Context) {
         get() = prefs.getString("intro_outro_episode", "{}") ?: "{}"
         set(value) { prefs.edit().putString("intro_outro_episode", value).apply() }
 
-    /** 自动识别片头片尾（默认关）。关掉时完全走手动/旧季级设置。 */
+    /** 自动识别片头片尾（默认开：边看边学，学会就自动跳片头；关掉后完全走手动设置）。 */
     var autoIntroOutroEnabled: Boolean
-        get() = prefs.getBoolean("auto_intro_outro", false)
+        get() = prefs.getBoolean("auto_intro_outro", true)
         set(value) { prefs.edit().putBoolean("auto_intro_outro", value).apply() }
 
     var proxyThreads: Int

@@ -40,6 +40,8 @@ object WatchPartySession {
     private var lastBroadcastAt = 0L
     /** 本房间内已被房主同意过的设备，退出再进免确认、不受 2 分钟限制 */
     private val approvedIds = mutableSetOf<String>()
+    /** 刚被房主拒绝的设备：忽略它之前排队、晚到的补敲门；等它真正点「重新申请」或重新拿邀请码加入才解除 */
+    private val rejectedKnocks: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
 
     // ---- 短时直链（本地缺这一集时的兜底）防泄露参数 ----
     /** 同一集 60 秒内只允许请求一次，避免有人反复刷着要链接 */
@@ -141,6 +143,15 @@ object WatchPartySession {
         return Result.success(inviteOf(code, password))
     }
 
+    /** 被拒后重新申请：清掉拒绝标记，重新敲一次门；房间码和密码保持不变 */
+    fun retryJoin(): Boolean {
+        val cur = _state.value
+        if (!cur.active || cur.isHost) return false
+        _state.update { it.copy(rejected = false, error = null, connecting = true) }
+        channel?.sendKnock(retry = true)
+        return true
+    }
+
     /** 加入端：应用启动/回到前台时静默回到上次的房间（房主复用同一邀请码时，节目事件能直接送达）。
      *  用户主动「退出房间」会清掉记录，不会自动回来。 */
     fun tryAutoRejoin(): Boolean {
@@ -180,15 +191,43 @@ object WatchPartySession {
             userId = uid,
             userName = name,
             amHost = host,
+            freshJoin = !host,
             callbacks = object : WatchPartyChannel.Callbacks {
                 override fun onConnected() {
                     LogUtils.d(TAG, "房间已连接：$code")
-                    _state.update { it.copy(connecting = false, connected = true, error = null) }
+                    _state.update {
+                        it.copy(
+                            connecting = false,
+                            connected = true,
+                            error = null,
+                            reconnectAttempt = 0,
+                            disconnectedAt = 0L,
+                        )
+                    }
                 }
 
                 override fun onDisconnected(reason: String?) {
+                    LogUtils.d(TAG, "房间断开：$reason")
                     _state.update {
-                        it.copy(connecting = false, connected = false, error = reason)
+                        it.copy(
+                            connecting = false,
+                            connected = false,
+                            error = null,
+                            disconnectedAt = it.disconnectedAt.takeIf { t -> t > 0L }
+                                ?: System.currentTimeMillis(),
+                        )
+                    }
+                }
+
+                override fun onReconnecting(attempt: Int) {
+                    _state.update {
+                        it.copy(
+                            connecting = true,
+                            connected = false,
+                            reconnectAttempt = attempt,
+                            disconnectedAt = it.disconnectedAt.takeIf { t -> t > 0L }
+                                ?: System.currentTimeMillis(),
+                        )
                     }
                 }
 
@@ -256,13 +295,18 @@ object WatchPartySession {
                     endRoomForGuest()
                 }
 
-                override fun onKnock(userId: String, userName: String) {
+                override fun onKnock(userId: String, userName: String, retry: Boolean, fresh: Boolean) {
                     // 房主侧准入控制：老熟人直接放行；邀请码过期直接拒；否则排队等房主点同意
                     if (_state.value.isHost) {
                         if (approvedIds.contains(userId)) {
                             channel?.sendAdmit(userId)
                             return
                         }
+                        // 拒绝的那一下，可能还有一条 knock 已经在网络上排队，十几秒后才到。
+                        // 只有用户主动点「重新申请」（retry）才解除拦截；首次加入的 fresh 包
+                        // 也可能被中继压后几十秒才送达，不能拿它当解除依据，否则横幅会回弹。
+                        if (retry) rejectedKnocks.remove(userId)
+                        if (!retry && rejectedKnocks.contains(userId)) return
                         if (System.currentTimeMillis() > _state.value.inviteExpiresAt) {
                             channel?.sendReject(userId, "邀请码已过期，请房主重新开启邀请")
                             return
@@ -284,6 +328,8 @@ object WatchPartySession {
                     _state.update {
                         it.copy(
                             approved = true,
+                            rejected = false,
+                            connecting = false,
                             error = null,
                             pending = emptyList(),
                             // 记住被同意的时间：之后第一个节目直接进入，不再弹 3 秒跟随倒计时
@@ -321,8 +367,15 @@ object WatchPartySession {
                 }
 
                 override fun onRejected(reason: String?) {
-                    leave()
-                    _state.update { it.copy(error = reason ?: "房主拒绝了加入请求") }
+                    // 不要 leave：leave 会把房间码/密码清掉，界面连“重新申请”都没法点。
+                    // 保留房间，标记 rejected 并停掉自动敲门，等用户点“重新申请”。
+                    _state.update {
+                        it.copy(
+                            approved = false,
+                            rejected = true,
+                            error = reason ?: "房主拒绝了你的加入申请",
+                        )
+                    }
                 }
 
                 override fun onDecryptFailed() {
@@ -369,6 +422,8 @@ object WatchPartySession {
                 }
                 if (!current.active || !current.connected) continue
                 if (!current.approved) {
+                    // 被拒绝后别再每 10 秒自动敲门：等用户点“重新申请”，否则房主会一直收到骚扰
+                    if (current.rejected) continue
                     // 还没被放行：每 10 秒补敲一次门。房主那边 approvedIds 是白名单，
                     // 收到会再发一次 admit，所以 admit 丢包/断流也能自愈，不会永远卡在「等待房主同意」
                     ch.sendKnock()
@@ -470,6 +525,7 @@ object WatchPartySession {
         channel?.sendReject(userId, "房主拒绝了加入请求")
         approvedIds.remove(userId)
         saveApproved(_state.value.code, approvedIds)
+        rejectedKnocks.add(userId)
         _state.update { current ->
             current.copy(
                 pending = current.pending.filterNot { it.userId == userId },

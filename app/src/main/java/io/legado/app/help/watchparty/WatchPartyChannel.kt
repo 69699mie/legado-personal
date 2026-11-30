@@ -38,15 +38,22 @@ class WatchPartyChannel(
     val userId: String,
     val userName: String,
     private val amHost: Boolean,
+    /** 这次是用户主动加入：首次敲门带 fresh，房主据此把「刚被拒绝」的拦截解除 */
+    private val freshJoin: Boolean = false,
     private val callbacks: Callbacks,
 ) {
+
+    /** fresh 只用在本次连接的第一条 knock；后续断线重连不再带，避免被拒后重连又自动排队 */
+    @Volatile private var freshKnockPending = freshJoin
 
     interface Callbacks {
         fun onConnected()
         fun onDisconnected(reason: String?)
+        /** 断线后第 n 次重连（n 从 1 开始），界面据此显示“正在重连…（第 n 次）” */
+        fun onReconnecting(attempt: Int) {}
         fun onRemoteSync(state: PartySyncState)
         fun onMembersChanged(members: List<PartyMember>)
-        fun onKnock(userId: String, userName: String)
+        fun onKnock(userId: String, userName: String, retry: Boolean, fresh: Boolean)
         fun onAdmitted()
         fun onRejected(reason: String?)
         fun onDecryptFailed()
@@ -71,8 +78,12 @@ class WatchPartyChannel(
     private companion object {
         const val TAG = "WatchPartyChannel"
         const val MEMBER_TIMEOUT_MS = 90_000L
-        /** 45 秒收不到任何消息（含房主 10 秒一次的同步包）就认为长流已死，主动重连 */
-        const val IDLE_RECONNECT_MS = 45_000L
+        /**
+         * 20 秒收不到任何消息就认为长流已死，主动重连。
+         * 心跳 10 秒一次，等于「连续漏两次」才判定断线：既能把「卡住没反应」的体感
+         * 从原来的 45 秒压到 20 秒上下，又不至于弱网抖一下就连环误判。
+         */
+        const val IDLE_RECONNECT_MS = 20_000L
         /** 兜底轮询间隔：WS 不通时每隔这么久拉一次增量消息 */
         const val POLL_INTERVAL_MS = 5_000L
     }
@@ -83,8 +94,14 @@ class WatchPartyChannel(
     /** 已接受过的 sync 的 sentAt（按 userId）：轮询重放的旧消息直接丢掉，否则倍速/暂停会被来回改 */
     private val syncFreshness = SyncFreshness()
 
-    private val channel = "legado-" + MessageDigest.getInstance("SHA-256")
-        .digest("wp|$roomCode|$password".toByteArray(Charsets.UTF_8))
+    /**
+     * 频道名只由房间号派生，密码只进 AES 密钥。
+     * 之前把密码也掺进频道名，导致密码输错的人被支到一个同名的空频道里：
+     * 连接成功、成员为空、永远收不到房主的广播，也就永远不会触发「密码不对」的提示。
+     * 现在错密码的人会正常收到房主的加密广播，解密失败即报错。
+     */
+    private val channel = "legado2-" + MessageDigest.getInstance("SHA-256")
+        .digest("wp2|$roomCode".toByteArray(Charsets.UTF_8))
         .joinToString("") { "%02x".format(it) }
         .take(24)
 
@@ -155,8 +172,13 @@ class WatchPartyChannel(
                 val now = System.currentTimeMillis()
                 if (connected && lastRxAt > 0 && now - lastRxAt > IDLE_RECONNECT_MS) {
                     android.util.Log.d(TAG, "长流 ${IDLE_RECONNECT_MS}ms 无数据，主动重连")
+                    // 只 cancel socket 不会通知会话层：ws.cancel() 在断网时经常不回调 onFailure，
+                    // 界面会一直显示「连接正常」、断线黄条永远不出现。这里直接按掉线处理并重连。
+                    connected = false
                     runCatching { readerCall?.cancel() }
+                    readerCall = null
                     runCatching { ws?.cancel() }
+                    wsLost()
                 }
             }
         }.also { it.isDaemon = true }.start()
@@ -176,7 +198,9 @@ class WatchPartyChannel(
         synchronized(members) { members.clear() }
     }
 
-    fun sendKnock() = publish("knock", selfJson())
+    fun sendKnock(retry: Boolean = false) = publish("knock", selfJson().apply {
+        if (retry) addProperty("retry", true)
+    })
 
     fun announce() = publish("hello", selfJson())
 
@@ -287,7 +311,16 @@ class WatchPartyChannel(
         lastRxAt = System.currentTimeMillis()
         callbacks.onConnected()
         // 房主直接打招呼；加入端先敲门，等房主同意后才 announce
-        if (amHost || approved) publish("hello", selfJson()) else publish("knock", selfJson())
+        if (amHost || approved) {
+            publish("hello", selfJson())
+        } else {
+            val body = selfJson()
+            if (freshKnockPending) {
+                body.addProperty("fresh", true)
+                freshKnockPending = false
+            }
+            publish("knock", body)
+        }
     }
 
     private fun subscribeViaWs(): Boolean {
@@ -481,6 +514,7 @@ class WatchPartyChannel(
             else -> 30_000L
         }
         retries++
+        callbacks.onReconnecting(retries)
         Thread {
             try {
                 Thread.sleep(delayMs)
@@ -499,7 +533,9 @@ class WatchPartyChannel(
         val enc = obj.get("enc")?.asString ?: return
         val plain = decrypt(enc)
         if (plain == null) {
-            if (!decryptFailureReported) {
+            // 房主自己的密码不会错，解不开只可能是「有人拿错密码敲门」。
+            // 这跟房主无关，不能把「密码不对」的横幅甩到房主脸上，静默丢弃即可。
+            if (!amHost && !decryptFailureReported) {
                 decryptFailureReported = true
                 callbacks.onDecryptFailed()
             }
@@ -510,7 +546,12 @@ class WatchPartyChannel(
             "knock" -> {
                 val id = data.get("userId")?.asString ?: return
                 if (id == userId) return
-                if (amHost) callbacks.onKnock(id, data.get("userName")?.asString ?: "有人")
+                if (amHost) callbacks.onKnock(
+                    id,
+                    data.get("userName")?.asString ?: "有人",
+                    data.get("retry")?.asBoolean ?: false,
+                    data.get("fresh")?.asBoolean ?: false,
+                )
             }
 
             "admit" -> {

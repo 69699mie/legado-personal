@@ -42,6 +42,21 @@ class AutoAdvancePolicyTest {
     )
 
     @Test
+    fun `no warning when outro is inside six second lead window`() {
+        // 片尾点距结尾不足 6 秒：warningPos 会算成 0，旧逻辑一开播就弹“即将跳过片尾”
+        val shortOutro = state(position = 0L, duration = 10 * 60_000L, outro = 5_000L)
+        assertEquals(
+            AutoAdvancePolicy.Decision.None,
+            AutoAdvancePolicy.decide(shortOutro, AutoAdvancePolicy.Trigger.WARNING),
+        )
+        val exact = state(position = 0L, duration = 10 * 60_000L, outro = 6_000L)
+        assertEquals(
+            AutoAdvancePolicy.Decision.None,
+            AutoAdvancePolicy.decide(exact, AutoAdvancePolicy.Trigger.WARNING),
+        )
+    }
+
+    @Test
     fun `outro advances exactly one episode`() {
         val d = AutoAdvancePolicy.decide(state(position = 11 * 60_000L + 500), AutoAdvancePolicy.Trigger.OUTRO)
         assertEquals(AutoAdvancePolicy.Decision.Advance(b), d)

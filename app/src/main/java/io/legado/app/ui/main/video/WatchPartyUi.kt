@@ -267,6 +267,23 @@ private fun PartyPanelContent(
             } else {
                 Text("邀请已过期，对方现在加入会被拒绝", color = Color(0xFFD32F2F), fontSize = 12.sp)
             }
+        } else if (!state.approved && state.rejected) {
+            Text("房主拒绝了你的加入申请", color = Color(0xFFD32F2F), fontSize = 13.sp, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedButton(
+                    onClick = {
+                        if (WatchPartySession.retryJoin()) onMessage("已重新发送申请，等待房主同意…")
+                    },
+                    shape = RoundedCornerShape(20.dp),
+                    border = BorderStroke(1.dp, Color(0xFF3C3C43)),
+                ) { Text("重新申请", color = Color.Black, fontSize = 13.sp) }
+                OutlinedButton(
+                    onClick = { WatchPartySession.leaveAndForget() },
+                    shape = RoundedCornerShape(20.dp),
+                    border = BorderStroke(1.dp, Color(0xFF3C3C43)),
+                ) { Text("知道了，退出", color = partyHint, fontSize = 13.sp) }
+            }
         } else if (!state.approved) {
             Text("已申请，等待房主同意（每 10 秒自动重试）…", color = Color(0xFFD32F2F), fontSize = 12.sp)
         } else if (state.hostLeft) {
@@ -329,6 +346,16 @@ private fun PartyPanelContent(
             }
             Spacer(Modifier.height(if (compact) 8.dp else 12.dp))
         }
+        // 播放页不再弹状态条，连接情况在这里一行说清楚：出错/重连中/已连接
+        if (state.error == null) {
+            val status = when {
+                state.reconnectAttempt > 0 -> "重连中…（第 ${state.reconnectAttempt} 次）" to Color(0xFFF9A825)
+                !state.connected -> "连接中…" to partyHint
+                else -> "已连接" to Color(0xFF2E7D32)
+            }
+            Text(status.first, color = status.second, fontSize = 12.sp)
+            Spacer(Modifier.height(6.dp))
+        }
         Text("在线", color = Color.Black, fontSize = 13.sp)
         Spacer(Modifier.height(4.dp))
         val me = PartyMember(
@@ -351,9 +378,9 @@ private fun PartyPanelContent(
             }
             line()
         }
-        state.error?.let {
+        if (state.error != null && !state.rejected) {
             Spacer(Modifier.height(if (compact) 8.dp else 12.dp))
-            Text("连接异常：$it", color = Color(0xFFD32F2F), fontSize = 12.sp)
+            Text("连接异常：${state.error}", color = Color(0xFFD32F2F), fontSize = 12.sp)
         }
         state.publishError?.let {
             Spacer(Modifier.height(6.dp))

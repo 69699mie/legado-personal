@@ -19,8 +19,20 @@ object EpisodeAudioStore {
     private const val MAGIC = 0x56494F31
     private const val MAGIC_TAIL = 0x56494F32
     private const val MAX_FILES = 400
+    /** 单季最多留多少集样本：一季 100 集足够比对，长剧不能把学习目录堆满 */
+    private const val MAX_PER_SEASON = 100
+    /** 不在影视库里的剧，留 30 天还不用就清掉；在库里的按“最近使用 + 命中次数”参与排序 */
+    private const val ORPHAN_GRACE_MS = 30L * 24 * 60 * 60 * 1000
+    /** 超过半年没被用过、且已经不在库里的样本，直接清 */
+    private const val MAX_AGE_MS = 180L * 24 * 60 * 60 * 1000
     /** 两个窗口起点/终点差在这以内，视为同一个位置，改用“帧更多”的那个。 */
     private const val SAME_POSITION_MS = 5_000L
+
+    /** 当前影视库里的剧名：由 ViewModel 在每轮扫描后更新，用来判断样本“还在不在用” */
+    @Volatile
+    private var activeTitles: Set<String> = emptySet()
+
+    private val lock = Any()
 
     private val dir: File by lazy {
         File(appCtx.filesDir, "introoutro").apply { if (!exists()) mkdirs() }
@@ -34,6 +46,10 @@ object EpisodeAudioStore {
         val episode: Int,
         val updatedAt: Long,
         val ver: Int = 1,
+        /** 最近一次被拿去当参考集的时间：判断“还在不在用”，比只看写入时间准 */
+        val lastUsedAt: Long = updatedAt,
+        /** 被命中过多少次：高命中的样本优先保留 */
+        val useCount: Int = 0,
     )
 
     /**
@@ -45,27 +61,29 @@ object EpisodeAudioStore {
 
     fun save(fid: String, meta: Meta, head: EpisodeFeatureProfile?, tail: EpisodeFeatureProfile?) {
         if (head == null && tail == null) return
-        runCatching {
-            val file = File(dir, "$fid.feat")
-            val tmp = File(dir, "$fid.tmp")
-            // 同一集可能被看第二遍：从中间续播时窗口只覆盖中段，
-            // 若直接覆盖，就会把上次那份“从 0 开始的完整开头窗口”弄丢。
-            val old = load(fid)
-            val mergedHead = pickHead(old?.first, head)
-            val mergedTail = pickTail(old?.second, tail)
-            if (mergedHead == null && mergedTail == null) return@runCatching
-            BufferedOutputStream(tmp.outputStream()).use { bos ->
-                DataOutputStream(bos).use { out ->
-                    out.writeInt(MAGIC)
-                    writeProfile(out, mergedHead)
-                    out.writeInt(MAGIC_TAIL)
-                    writeProfile(out, mergedTail)
+        synchronized(lock) {
+            runCatching {
+                val file = File(dir, "$fid.feat")
+                val tmp = File(dir, "$fid.tmp")
+                // 同一集可能被看第二遍：从中间续播时窗口只覆盖中段，
+                // 若直接覆盖，就会把上次那份“从 0 开始的完整开头窗口”弄丢。
+                val old = load(fid)
+                val mergedHead = pickHead(old?.first, head)
+                val mergedTail = pickTail(old?.second, tail)
+                if (mergedHead == null && mergedTail == null) return@runCatching
+                BufferedOutputStream(tmp.outputStream()).use { bos ->
+                    DataOutputStream(bos).use { out ->
+                        out.writeInt(MAGIC)
+                        writeProfile(out, mergedHead)
+                        out.writeInt(MAGIC_TAIL)
+                        writeProfile(out, mergedTail)
+                    }
                 }
+                if (file.exists()) file.delete()
+                tmp.renameTo(file)
+                updateIndex(fid, meta.copy(ver = BASELINE_VERSION))
+                prune()
             }
-            if (file.exists()) file.delete()
-            tmp.renameTo(file)
-            updateIndex(fid, meta.copy(ver = BASELINE_VERSION))
-            prune()
         }
     }
 
@@ -97,7 +115,15 @@ object EpisodeAudioStore {
             val profiles = load(entry.key) ?: return@forEach
             out.add(Triple(entry.key, profiles.first, profiles.second))
         }
+        // 这些样本刚被真正拿去比对过：记“最近使用 + 命中次数”，清理时优先留它们
+        markUsed(out.map { it.first })
         return out
+    }
+
+    /** 影视库扫描结束后更新“在用剧名”，供 prune 判断哪些样本已经不在库了。 */
+    fun updateActiveTitles(titles: Set<String>) {
+        activeTitles = titles.filter { it.isNotBlank() }.toSet()
+        runCatching { prune() }
     }
 
     /**
@@ -126,6 +152,21 @@ object EpisodeAudioStore {
 
     private fun endMs(profile: EpisodeFeatureProfile): Long =
         profile.startMs + profile.size.toLong() * profile.stepMs
+
+    private fun markUsed(fids: List<String>) {
+        if (fids.isEmpty()) return
+        synchronized(lock) {
+            runCatching {
+                val index = readIndex()
+                val now = System.currentTimeMillis()
+                fids.forEach { fid ->
+                    val meta = index[fid] ?: return@forEach
+                    index[fid] = meta.copy(lastUsedAt = now, useCount = meta.useCount + 1)
+                }
+                writeIndex(index)
+            }
+        }
+    }
 
     fun removeSeries(titlePrefix: String) {
         runCatching {
@@ -193,6 +234,8 @@ object EpisodeAudioStore {
                     episode = obj.optInt("ep", 0),
                     updatedAt = obj.optLong("t", 0L),
                     ver = obj.optInt("ver", 1),
+                    lastUsedAt = obj.optLong("used", obj.optLong("t", 0L)),
+                    useCount = obj.optInt("uses", 0),
                 )
             }
         }
@@ -209,6 +252,8 @@ object EpisodeAudioStore {
                 put("ep", meta.episode)
                 put("t", meta.updatedAt)
                 put("ver", meta.ver)
+                put("used", meta.lastUsedAt)
+                put("uses", meta.useCount)
             })
         }
         indexFile.writeText(json.toString())
@@ -216,19 +261,64 @@ object EpisodeAudioStore {
 
     private fun updateIndex(fid: String, meta: Meta) {
         val index = readIndex()
-        index[fid] = meta
+        // 保留老的“最近使用/命中次数”，别因为重采一次就把使用记录清零
+        val old = index[fid]
+        index[fid] = meta.copy(
+            lastUsedAt = if (old != null && old.lastUsedAt > meta.updatedAt) old.lastUsedAt else meta.updatedAt,
+            useCount = old?.useCount ?: meta.useCount,
+        )
         writeIndex(index)
     }
 
-    /** 只保留最近 [MAX_FILES] 集，避免无限增长。 */
+    /**
+     * 自动清理，不是只看“放了多久”：
+     * 1) 已经不在影视库里的剧，30 天没被用过就删；
+     * 2) 半年没被用过、且不在库里（或在库里但从没命中过）的样本删；
+     * 3) 超过 [MAX_FILES] 条时，按“是否在库 + 最近使用 + 命中次数”排序，留高分、删低分。
+     */
     private fun prune() {
         val index = readIndex()
-        if (index.size <= MAX_FILES) return
-        val stale = index.entries.sortedBy { it.value.updatedAt }.take(index.size - MAX_FILES)
-        stale.forEach {
-            File(dir, "${it.key}.feat").delete()
-            index.remove(it.key)
+        val now = System.currentTimeMillis()
+        val active = activeTitles
+        val removed = HashSet<String>()
+
+        fun drop(fid: String) {
+            File(dir, "$fid.feat").delete()
+            index.remove(fid)
+            removed.add(fid)
         }
-        writeIndex(index)
+
+        // 分数越高越该留：在库 +2，最近用过 0~2，命中次数 0~1
+        fun score(meta: Meta): Double {
+            val inLibrary = if (meta.title in active) 2.0 else 0.0
+            val recency = (1.0 - (now - meta.lastUsedAt).toDouble() / MAX_AGE_MS).coerceIn(0.0, 1.0) * 2.0
+            val uses = meta.useCount.coerceAtMost(20) / 20.0
+            return inLibrary + recency + uses
+        }
+
+        if (active.isNotEmpty()) {
+            index.entries.toList().forEach { (fid, meta) ->
+                val age = now - meta.lastUsedAt
+                val notInLibrary = meta.title.isNotBlank() && meta.title !in active
+                if (notInLibrary && age > ORPHAN_GRACE_MS) drop(fid)
+                else if (age > MAX_AGE_MS && (notInLibrary || meta.useCount <= 0)) drop(fid)
+            }
+        }
+
+        // 单季上限：一季 100 集已经够比对用了，长剧（几百集）不能把整个学习目录堆满
+        index.entries.groupBy { it.value.key }.forEach { (_, entries) ->
+            if (entries.size > MAX_PER_SEASON) {
+                entries.sortedBy { score(it.value) }
+                    .take(entries.size - MAX_PER_SEASON)
+                    .forEach { drop(it.key) }
+            }
+        }
+
+        if (index.size > MAX_FILES) {
+            index.entries.sortedBy { score(it.value) }
+                .take(index.size - MAX_FILES)
+                .forEach { drop(it.key) }
+        }
+        if (removed.isNotEmpty()) writeIndex(index)
     }
 }

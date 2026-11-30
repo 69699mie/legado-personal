@@ -122,6 +122,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -168,6 +169,7 @@ import androidx.media3.ui.SubtitleView
 import coil3.compose.AsyncImage
 import io.legado.app.data.repository.VideoSettingsRepository
 import io.legado.app.help.video.AutoAdvancePolicy
+import io.legado.app.help.video.VideoCacheManager
 import io.legado.app.help.video.introoutro.EpisodeAudioCapture
 import io.legado.app.help.BackupToastGate
 import io.legado.app.help.storage.Backup
@@ -216,6 +218,37 @@ private const val MAX_AUTO_INTRO_END_MS = 330_000L
 
 /** 播放进度落库间隔；不在播放中时靠暂停/退出/切集/播放结束/拖动松手补写 */
 private const val PROGRESS_SAVE_INTERVAL_MS = 10_000L
+
+/**
+ * 网络类播放失败的重试节奏（用户定稿：静默重试 3 次，仍失败只在顶部留一条小提示）。
+ * 三次间隔依次拉长，给网盘代理补分片的时间。
+ */
+private val NET_RETRY_DELAYS_MS = longArrayOf(3_000L, 7_000L, 12_000L)
+
+/**
+ * 这一条到底算不算网络问题。
+ * ExoPlayer 经常把 HttpDataSourceException(InterruptedIOException/SocketException) 包成
+ * ERROR_CODE_FAILED_RUNTIME_CHECK，只看 errorCode 会漏判，所以顺着 cause 链找 IOException。
+ */
+private fun isNetworkPlaybackError(error: PlaybackException): Boolean {
+    if (error.errorCode in intArrayOf(
+            PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+            PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+            PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
+        )
+    ) return true
+    var t: Throwable? = error.cause
+    var depth = 0
+    while (t != null && depth < 8) {
+        if (t is java.io.IOException || t is java.net.UnknownHostException ||
+            t is java.net.SocketException || t is java.net.SocketTimeoutException
+        ) return true
+        t = t.cause
+        depth++
+    }
+    return false
+}
 
 val pinyinCollator = Collator.getInstance(Locale.CHINA)
 
@@ -528,15 +561,71 @@ fun VideoScraperScreen(isActive: Boolean = true, modifier: Modifier = Modifier, 
                 }
             }
         } else {
+            // 扫描文案只闪一下，不常驻；圆环继续按真实进度走
+            var showScanLine by remember { mutableStateOf(false) }
+            var scanLineText by remember { mutableStateOf("") }
+            var showScanDone by remember { mutableStateOf(false) }
+            var showSyncMessage by remember { mutableStateOf(false) }
+            LaunchedEffect(uiState.isLoading, uiState.scanTotal > 0) {
+                if (uiState.isLoading && uiState.scanTotal > 0) {
+                    scanLineText = if (uiState.scanLabel.isNotBlank()) {
+                        "正在扫描《${uiState.scanLabel}》 ${uiState.scanDone}/${uiState.scanTotal}"
+                    } else {
+                        "正在读取影视库…"
+                    }
+                    showScanLine = true
+                    delay(3000)
+                    showScanLine = false
+                }
+            }
+            LaunchedEffect(uiState.scanFinishedAt, uiState.isLoading) {
+                if (!uiState.isLoading && uiState.scanFinishedAt > 0L && uiState.seriesList.isNotEmpty()) {
+                    showScanDone = true
+                    scanLineText = "扫描完成 · 共 ${uiState.seriesList.size} 部"
+                    showScanLine = true
+                    delay(3000)
+                    showScanLine = false
+                    showScanDone = false
+                }
+            }
+            // 同步/刮削结果也只闪现 3 秒，别在首页顶上挂一整天
+            LaunchedEffect(uiState.syncMessage, uiState.scanFinishedAt) {
+                val msg = uiState.syncMessage
+                // 「内容无变化」没必要再占一行，扫描完成那行已经说清楚了
+                if (!msg.isNullOrBlank() && msg != "已同步，内容无变化") {
+                    showSyncMessage = true
+                    delay(3000)
+                    showSyncMessage = false
+                }
+            }
+            val scanProgress = if (uiState.scanTotal > 0) {
+                (uiState.scanDone.toFloat() / uiState.scanTotal).coerceIn(0f, 1f)
+            } else 0f
             Column(modifier = modifier.fillMaxSize().statusBarsPadding()) {
                 Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                     AppText(text = "影视库", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f).padding(start = 16.dp))
                     IconButton(onClick = { showSettingsDialog = true }) { Icon(Icons.Default.Settings, contentDescription = "设置") }
-                    IconButton(onClick = { viewModel.loadLibraryVideos() }, enabled = !uiState.isLoading) { Icon(Icons.Default.Refresh, contentDescription = "刷新", tint = if (uiState.isLoading) Color.Gray else Color.Black) }
+                    LibraryScanButton(
+                        isLoading = uiState.isLoading,
+                        progress = scanProgress,
+                        done = uiState.scanDone,
+                        total = uiState.scanTotal,
+                        showDone = showScanDone,
+                        onClick = { viewModel.loadLibraryVideos() },
+                    )
+                }
+                if (showScanLine) {
+                    Box(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).background(
+                            Color(0xFFF2F2F2), RoundedCornerShape(8.dp)
+                        ).padding(horizontal = 10.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        AppText(scanLineText, color = Color(0xFF555555), style = MaterialTheme.typography.bodySmall)
+                    }
                 }
                 if (uiState.errorMsg != null && !uiState.isLoading) { Box(modifier = Modifier.fillMaxWidth().background(Color(0xFFFFCDD2)).padding(8.dp), contentAlignment = Alignment.Center) { AppText(uiState.errorMsg!!, color = Color.Red, style = MaterialTheme.typography.bodySmall) } }
-                // 每次刷新/回前台同步都给一句结果，别让「点了没反应」再次发生
-                if (uiState.syncMessage != null && !uiState.isLoading) { Box(modifier = Modifier.fillMaxWidth().background(Color(0xFFEEEEEE)).padding(6.dp), contentAlignment = Alignment.Center) { AppText(uiState.syncMessage!!, color = Color(0xFF555555), style = MaterialTheme.typography.bodySmall) } }
+                if (showSyncMessage && uiState.syncMessage != null) { Box(modifier = Modifier.fillMaxWidth().background(Color(0xFFEEEEEE)).padding(6.dp), contentAlignment = Alignment.Center) { AppText(uiState.syncMessage!!, color = Color(0xFF555555), style = MaterialTheme.typography.bodySmall) } }
 
                 if (uiState.isLoading && uiState.seriesList.isEmpty()) {
                     Box(modifier = Modifier.fillMaxSize().background(AppBackgroundColor))
@@ -592,12 +681,6 @@ fun VideoScraperScreen(isActive: Boolean = true, modifier: Modifier = Modifier, 
                         }
                     }
                 }
-            }
-        }
-        val showLoadingOverlay = (uiState.isLoading || uiState.isScraping) && uiState.currentSeries == null && uiState.playUrl == null && uiState.currentPlayFile == null && !uiState.isDirectPlay
-        if (showLoadingOverlay) {
-            Box(modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 100.dp).background(Color.White.copy(alpha = 0.95f), RoundedCornerShape(24.dp)).border(1.dp, Color.Gray.copy(alpha = 0.2f), RoundedCornerShape(24.dp)).padding(horizontal = 24.dp, vertical = 12.dp)) {
-                AnimatedLoadingDots(color = Color.Black, fontSize = 14.sp, text = if (uiState.isScraping) "正在刮削数据" else "正在刷新列表")
             }
         }
     }
@@ -1142,6 +1225,8 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
     var isLongPressing by remember { mutableStateOf(false) }
     var showLongPressText by remember { mutableStateOf(true) } // 🌟 控制长按提示短暂显示后自动淡出
     var playerToastMessage by remember { mutableStateOf<String?>(null) }
+    // 网络类播放错误：不再弹“播放失败详情”大弹窗，只在画面顶部留一个小条，点一下重连
+    var netRetryTip by remember { mutableStateOf(false) }
     // 一起看的两句提示（「张三」已退出房间 / 房主已离开，房间已结束）：单独一份，固定 2 秒消失
     var partyNoticeMessage by remember { mutableStateOf<String?>(null) }
 
@@ -1210,9 +1295,29 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
     // 之后因为 isPlaying 仍为 false 永远只能走 pause → 图标不切回、双击/拖进度都救不回来。
     var isPlaying by remember { mutableStateOf(false) }
     var isBuffering by remember { mutableStateOf(true) }
+    // 本集至少成功播过一次（首帧就绪）。用来区分「本来在播、突然卡住」和「第一次打开正在加载」
+    var hasReadyOnce by remember { mutableStateOf(false) }
     // 一起看
     val partyState by WatchPartySession.state.collectAsState()
     var showPartyPanel by remember { mutableStateOf(false) }
+
+    // 卡缓冲兜底：播到一半突然断网时，本地代理会把连接一直挂着不返回，ExoPlayer 停在 BUFFERING
+    // 既不报错也不推进，用户只看到“正在加载中”一直转。超过 30 秒仍没动就按网络异常处理，
+    // 出顶部小条（点一下整条重连），不弹任何窗。
+    LaunchedEffect(isBuffering, hasReadyOnce) {
+        if (!isBuffering || !hasReadyOnce) return@LaunchedEffect
+        var waited = 0L
+        while (waited < 30_000L) {
+            delay(5_000L)
+            waited += 5_000L
+            if (!isBuffering) return@LaunchedEffect
+        }
+        if (isBuffering) {
+            netRetryTip = true
+            android.util.Log.d("Video", "缓冲卡住超过 30 秒，转网络异常小提示")
+        }
+    }
+    // 播放页不再显示任何一起看状态条，连接/重连/出错统一在「一起看」面板里看
     // 一起看双向同步：本地操作时间 / 远端应用时间 / 最近一次跨集切换时间，用于防回环与防对切
     var lastLocalActionAt by remember { mutableLongStateOf(0L) }
     var lastAppliedRemoteAt by remember { mutableLongStateOf(0L) }
@@ -1236,6 +1341,7 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
     var showUnlockIcon by remember { mutableStateOf(false) }
     // 🌟 倍速从本地记忆恢复：切集、退出重进都保持用户上次的选择
     var playbackSpeed by remember { mutableFloatStateOf(1.0f) }
+    var showSpeedMenu by remember { mutableStateOf(false) }
     var showSettingsPanel by remember { mutableStateOf(false) }
     var showEpisodeDrawer by remember { mutableStateOf(false) }
     var gestureType by remember { mutableStateOf("") }
@@ -1257,42 +1363,58 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
     val episodeKey = remember(latestSeries.title, season, episodeNumber, currentFile.fid) {
         "${latestSeries.title}|S$season|E${episodeNumber ?: 0}|${currentFile.fid}"
     }
-    // 片头终点 / 片尾起点统一用绝对毫秒：集级记录优先，没有则回退旧的季级设置（距结尾 N 秒换算成绝对时间）
+    // 每集起播时清一次代理缓存：只留当前这一集，之前看过的全删（用户 2026-11-30 定稿）
+    // 稍等一下再删，让上一集的播放器/代理先把文件释放掉，避免删正在读的文件
+    LaunchedEffect(currentFile.fid) {
+        kotlinx.coroutines.delay(1000)
+        runCatching {
+            VideoCacheManager.onEpisodeStarted(
+                context = context,
+                currentFid = currentFile.fid,
+            )
+        }
+    }
     var introEndMs by remember(currentFile.fid) { mutableLongStateOf(0L) }
     var outroStartMs by remember(currentFile.fid) { mutableLongStateOf(0L) }
     // 两个字段各自的来源（manual/auto），手动设过的那一项自动永远不覆盖
     var introSrc by remember(currentFile.fid) { mutableStateOf("") }
     var outroSrc by remember(currentFile.fid) { mutableStateOf("") }
     fun reloadIntroOutro() {
-        val episode = viewModel.getEpisodeIntroOutro(currentFile.fid)
+        val episode = viewModel.getEpisodeIntroOutro(currentFile.fid, episodeKey)
         // 优先级：本集手动 > 本集自动(够稳) > 旧的季级手动 > 不跳。逐字段判断，互不牵连
         var pickedIntro = 0L
         var pickedOutro = 0L
         var pickedIntroSrc = ""
         var pickedOutroSrc = ""
         if (episode != null) {
-            val introOk = episode.introEndMs > 0L && (
-                episode.introSource == "manual" ||
-                    (episode.confidence >= 0.6 && episode.introEndMs <= MAX_AUTO_INTRO_END_MS)
-                )
+            val introOk = episode.introEndMs > 0L &&
+                (episode.introSource == "manual" ||
+                    (episode.confidence >= 0.5 && episode.introEndMs <= MAX_AUTO_INTRO_END_MS)) &&
+                (duration <= 0L || episode.introEndMs <= duration - 30_000L)
             if (introOk) {
                 pickedIntro = episode.introEndMs; pickedIntroSrc = episode.introSource
             }
-            val outroOk = episode.outroStartMs > 0L && (
-                episode.outroSource == "manual" || episode.confidence >= 0.6
-                )
+            val outroOk = episode.outroStartMs > 0L &&
+                (episode.outroSource == "manual" || episode.confidence >= 0.5) &&
+                (duration <= 0L || episode.outroStartMs < duration)
             if (outroOk) {
                 pickedOutro = episode.outroStartMs; pickedOutroSrc = episode.outroSource
             }
         }
         val seasonPair = viewModel.getIntroOutro(latestSeries.title, season)
         if (pickedIntro <= 0L && seasonPair.first > 0) {
-            pickedIntro = seasonPair.first * 1000L
-            pickedIntroSrc = "manual"
+            val candidate = seasonPair.first * 1000L
+            if (duration <= 0L || candidate <= duration - 30_000L) {
+                pickedIntro = candidate
+                pickedIntroSrc = "manual"
+            }
         }
         if (pickedOutro <= 0L && seasonPair.second > 0 && duration > 0L) {
-            pickedOutro = (duration - seasonPair.second * 1000L).coerceAtLeast(0L)
-            pickedOutroSrc = "manual"
+            val candidate = (duration - seasonPair.second * 1000L).coerceAtLeast(0L)
+            if (candidate < duration) {
+                pickedOutro = candidate
+                pickedOutroSrc = "manual"
+            }
         }
         introEndMs = pickedIntro
         outroStartMs = pickedOutro
@@ -1727,7 +1849,7 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
         // 慢网/限速下分片补不上来会让 ExoPlayer 直接报错中断，这里自动重试几次，
         // 把"一断就崩"变成"卡一会儿"；真正网络不通时才弹提示
         var autoRetry = 0
-        val maxAutoRetry = 5
+        val maxAutoRetry = NET_RETRY_DELAYS_MS.size
         val listener = object : Player.Listener {
             override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
                 isPlaying = playWhenReady
@@ -1751,6 +1873,10 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
                 if (state == Player.STATE_READY) {
                     duration = exoPlayer.duration.coerceAtLeast(0L)
                     EpisodeAudioCapture.setDuration(duration)
+                    // 能播了就把网络重试计数清零，并收掉顶部那条“网络异常”小提示
+                    autoRetry = 0
+                    netRetryTip = false
+                    hasReadyOnce = true
                     // 首次就绪时如果落在片尾（旧版本把整集时长写进进度），回到 0 重播，
                     // 避免「点开一集立刻又跳下一集」
                     if (awaitingFirstReady && duration > 0L) {
@@ -1812,30 +1938,30 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
                     sb.append("信息: ${cause.message ?: "无"}\n"); cause = cause.cause; depth++
                 }
                 // 网络类错误（分片补不上来/连接抖）先自动重试，别当场把用户踹出播放页
-                val isNetworkish = error.errorCode in intArrayOf(
-                    PlaybackException.ERROR_CODE_IO_UNSPECIFIED,
-                    PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
-                    PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
-                    PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
-                )
-                if (isNetworkish && autoRetry < maxAutoRetry) {
-                    autoRetry++
-                    playerToastMessage = "正在重试…"
+                val isNetworkish = isNetworkPlaybackError(error)
+                if (isNetworkish) {
+                    // 网络类错误：全程静默处理，绝不弹“播放失败详情”大弹窗（用户 2026-11-30 定稿）
                     val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
-                    android.util.Log.d("Video", "网络类错误，自动重试 $autoRetry/$maxAutoRetry pos=$pos")
-                    android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-                        runCatching {
-                            // 同一个 MediaItem 重新 prepare：代理任务还在，缺的分片会重新排队补
-                            exoPlayer.prepare()
-                            exoPlayer.seekTo(pos)
-                            exoPlayer.setPlaybackParameters(PlaybackParameters(playbackSpeed, 1.0f))
-                            exoPlayer.playWhenReady = true
-                        }
-                    }, 3000L)
-                } else if (isNetworkish) {
-                    errorDialogMsg = "网络速度跟不上，无法继续播放。\n\n" +
-                        "常见原因：网盘对当前账号限速、或当前网络带宽不足（4K 片源需要稳定 15Mbps 以上）。\n" +
-                        "可以稍后重试，或换更低码率的片源。\n\n详细错误：\n$sb"
+                    if (autoRetry < maxAutoRetry) {
+                        autoRetry++
+                        playerToastMessage = "网络异常，正在重试（$autoRetry/$maxAutoRetry）…"
+                        val delayMs = NET_RETRY_DELAYS_MS[minOf(autoRetry - 1, NET_RETRY_DELAYS_MS.lastIndex)]
+                        android.util.Log.d("Video", "网络类错误，静默重试 $autoRetry/$maxAutoRetry 等待${delayMs}ms pos=$pos")
+                        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                            runCatching {
+                                // 同一个 MediaItem 重新 prepare：代理任务还在，缺的分片会重新排队补
+                                exoPlayer.prepare()
+                                exoPlayer.seekTo(pos)
+                                exoPlayer.setPlaybackParameters(PlaybackParameters(playbackSpeed, 1.0f))
+                                exoPlayer.playWhenReady = true
+                            }
+                        }, delayMs)
+                    } else {
+                        // 三次都失败：只在画面顶部留一个小条，点一下就重连，不遮画面
+                        netRetryTip = true
+                        playerToastMessage = null
+                        android.util.Log.d("Video", "网络类错误重试 3 次仍失败，转为顶部小提示 pos=$pos")
+                    }
                 } else {
                     errorDialogMsg = sb.toString()
                 }
@@ -1849,6 +1975,15 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
             }
             // 先结算这一集的音频特征，再放掉解码器
             EpisodeAudioCapture.finish()
+            // 退出播放页也把代理缓存收敛到「刚看的这一集」：切集时清过一轮，
+            // 这里再兜一次，避免异常退出/直接返回留下上一集的旧文件。保留当前集，
+            // 下次点开还能直接续播（不再需要重新拉分片）。
+            runCatching {
+                VideoCacheManager.pruneOthers(
+                    context,
+                    currentFileState.value?.fid.orEmpty(),
+                )
+            }
             exoPlayer.removeListener(listener)
             exoPlayer.stop()
             exoPlayer.release()
@@ -1861,6 +1996,9 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
     LaunchedEffect(currentFile.fid) {
         userPickedAudio = false
         autoAudioFid = ""
+        // 换集相当于重新起播：卡缓冲判定和网络异常小条都从头开始
+        hasReadyOnce = false
+        netRetryTip = false
     }
     LaunchedEffect(audioTracks, outputChannelLimit, currentFile.fid) {
         if (userPickedAudio || autoAudioFid == currentFile.fid) return@LaunchedEffect
@@ -2118,7 +2256,22 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
         )
     }
 
-    Box(modifier = Modifier.fillMaxSize().background(Color.Black).pointerInput(isLocked, isInPip.value) {
+    // 手势层单独做成一个覆盖层：放在视频之上、控制条之下。
+    // 之前把 pointerInput 直接挂在根 Box 上，会跟底下的按钮抢事件，导致倍速/暂停/选集全点不动。
+    // 修法：控制条显示时，用 padding 把顶部工具栏、底部控制面板、左右侧边按钮这三块区域从手势层里挖掉，
+    // 只让中间视频区接收手势。这样按钮能正常点击，同时中间点空白收起控制条、双击快进、上下滑音量亮度都还在。
+    val controlsShown = showControls && !isLocked && !isInPip.value
+    val gesturePadH = if (controlsShown) 64.dp else 0.dp
+    val gesturePadTop = if (controlsShown) 60.dp else 0.dp
+    // 倍速档位展开时控制面板会向上长高，底部要让出的区域也要跟着变大，否则档位点不动
+    val gesturePadBottom = when {
+        controlsShown && showSpeedMenu -> 236.dp
+        controlsShown -> 128.dp
+        else -> 0.dp
+    }
+    val gestureLayer = Modifier.fillMaxSize()
+        .padding(start = gesturePadH, end = gesturePadH, top = gesturePadTop, bottom = gesturePadBottom)
+        .pointerInput(isLocked, isInPip.value, showControls) {
         if (isLocked || isInPip.value) { if (isLocked && !isInPip.value) detectTapGestures(onTap = { showUnlockIcon = true }); return@pointerInput }
         var gestureMode = ""; var startX = 0f; var startY = 0f; var startPos = 0L; var startBrightness = 0f; var startVolume = 0
         detectDragGestures(
@@ -2202,6 +2355,8 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
             onDragCancel = { if (gestureMode == "seek") currentPosition = dragStartPosition; gestureMode = ""; gestureType = ""; isDraggingSeekBar = false }
         )
     }.pointerInput(isLocked, showControls, showSettingsPanel, showEpisodeDrawer, isInPip.value) {
+        // 控制条显示时不要抢点击：底部倍速/暂停/选集都在这个全屏手势层下面，
+        // 之前 detectTapGestures 会把点击消费掉，导致这些按钮全部没反应。
         if (isLocked || showSettingsPanel || showEpisodeDrawer || isInPip.value) return@pointerInput
         detectTapGestures(
             onTap = { showControls = !showControls },
@@ -2253,7 +2408,9 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
                 }
             }
         )
-    }) {
+    }
+
+    Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
         AndroidView(factory = { ctx ->
             PlayerView(ctx).apply {
                 player = exoPlayer
@@ -2272,6 +2429,33 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
             }
         }, modifier = Modifier.fillMaxSize(), update = { view -> view.useController = false })
 
+        // 透明手势层：压在视频上、控制条下；控制条自己消费点击，空白处才走单击/双击/滑动
+        Box(modifier = gestureLayer)
+
+        // 网络异常小提示：重试 3 次仍失败才出现，点一下就地重连；不弹窗、不遮画面（用户定稿）
+        AnimatedVisibility(
+            visible = netRetryTip,
+            enter = fadeIn(animationSpec = tween(200)),
+            exit = fadeOut(animationSpec = tween(200)),
+            modifier = Modifier.align(Alignment.TopCenter).padding(top = if (isLandscape) 16.dp else 60.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .background(Color.Black.copy(alpha = 0.82f), RoundedCornerShape(18.dp))
+                    .clickable {
+                        netRetryTip = false
+                        playerToastMessage = "正在重连…"
+                        // 整条重走一次直链解析+prepare：重试计数也就跟着归零了
+                        viewModel.playVideo(context, series, currentFile)
+                    }
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                AppText(text = "网络异常，画面已暂停", color = Color.White, fontSize = 12.sp)
+                Spacer(Modifier.width(8.dp))
+                AppText(text = "点此重连", color = Color(0xFFFFD54F), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+            }
+        }
 
         // 一起看入口已收进「播放设置」面板，不再在播放页浮层上跟播放器控件抢位置
 
@@ -2495,8 +2679,36 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
                     IconButton(onClick = { showSettingsPanel = true }) { Icon(Icons.Default.Settings, contentDescription = "设置", tint = Color.White) }
                 }
 
-                Box(modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 12.dp).widthIn(max = if (isLandscape) 600.dp else 360.dp).fillMaxWidth(0.9f).background(Color(0xB31A1A1A), RoundedCornerShape(16.dp)).border(1.dp, Color.White.copy(alpha = 0.1f), RoundedCornerShape(16.dp)).padding(horizontal = 12.dp, vertical = 8.dp)) {
+                Box(modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = if (isLandscape) 40.dp else 12.dp).widthIn(max = if (isLandscape) 600.dp else 360.dp).fillMaxWidth(0.9f).background(Color(0xB31A1A1A), RoundedCornerShape(16.dp)).border(1.dp, Color.White.copy(alpha = 0.1f), RoundedCornerShape(16.dp)).padding(horizontal = 12.dp, vertical = 8.dp)) {
                     Column(modifier = Modifier.fillMaxWidth()) {
+                        // 倍速直选条：点 1.0x 直接在控制条内展开，点一下目标档位就生效，不再走会被裁掉的浮层菜单
+                        if (showSpeedMenu) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                                horizontalArrangement = Arrangement.SpaceEvenly,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f, 3.0f).forEach { speed ->
+                                    val selected = abs(playbackSpeed - speed) < 0.01f
+                                    AppText(
+                                        text = if (speed == 1.0f) "原速" else "${speed}x",
+                                        color = if (selected) Color(0xFFFFD54F) else Color.White.copy(alpha = 0.7f),
+                                        fontSize = 12.sp,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .clickable {
+                                                playbackSpeed = speed
+                                                exoPlayer.setPlaybackParameters(PlaybackParameters(speed, 1.0f))
+                                                pushLocalAction()
+                                                showSpeedMenu = false
+                                            }
+                                            .padding(horizontal = 6.dp, vertical = 6.dp),
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(2.dp))
+                        }
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             AppText(text = formatSmartTime(currentPosition), color = Color.White, fontSize = 12.sp)
                             var sliderWidth by remember { mutableStateOf(1f) }
@@ -2529,24 +2741,36 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
                         }
                         Spacer(modifier = Modifier.height(4.dp))
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                            Text(text = "${playbackSpeed}x", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold, modifier = Modifier.clickable {
-                                val nextSpeed = when(playbackSpeed) { 0.5f -> 0.75f; 0.75f -> 1.0f; 1.0f -> 1.25f; 1.25f -> 1.5f; 1.5f -> 2.0f; 2.0f -> 3.0f; else -> 0.5f }
-                                playbackSpeed = nextSpeed
-                                // 🌟 只在本播放页内生效（切集保留），退出播放页或重启 App 恢复 1.0x
-                                exoPlayer.setPlaybackParameters(PlaybackParameters(nextSpeed, 1.0f))
-                                pushLocalAction()
-                            }.padding(8.dp))
+                            Text(text = "${playbackSpeed}x", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold, modifier = Modifier.combinedClickable(
+                                onClick = { showSpeedMenu = !showSpeedMenu },
+                                onLongClick = {
+                                    // 长按秒回 1.0，不看菜单也能恢复
+                                    playbackSpeed = 1.0f
+                                    exoPlayer.setPlaybackParameters(PlaybackParameters(1.0f, 1.0f))
+                                    pushLocalAction()
+                                    showSpeedMenu = false
+                                    playerToastMessage = "已恢复 1.0x"
+                                }
+                            ).padding(8.dp))
                             Row(modifier = Modifier.weight(1f), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
                                 if (isLandscape) AppText(text = if (introEndMs > 0) formatIntroOutro((introEndMs / 1000L).toInt()) else "片头", color = Color.White, fontSize = 12.sp, modifier = Modifier.combinedClickable(
-                                    onClick = { if (currentPosition > 0L) { introEndMs = currentPosition; introSrc = "manual"; viewModel.saveEpisodeIntroOutro(currentFile.fid, episodeKey, introEndMs, outroStartMs, introSource = "manual", outroSource = outroSrc.ifBlank { "manual" }) } },
-                                    onLongClick = { introEndMs = 0L; viewModel.saveEpisodeIntroOutro(currentFile.fid, episodeKey, 0L, outroStartMs, introSource = "manual", outroSource = outroSrc.ifBlank { "manual" }) }
+                                    onClick = { if (currentPosition > 0L) { introEndMs = currentPosition; introSrc = "manual"; viewModel.saveEpisodeIntroOutro(currentFile.fid, episodeKey, introEndMs, outroStartMs, introSource = "manual", outroSource = if (outroStartMs > 0L) outroSrc.ifBlank { "auto" } else "auto") } },
+                                    onLongClick = {
+                                        // 清空只清「当前剧当前季」的片头，片尾原样保留；不写 manual 0
+                                        viewModel.clearSeasonIntroOutro(latestSeries.title, season, clearIntro = true)
+                                        introEndMs = 0L; introSrc = ""
+                                    }
                                 ).padding(horizontal = 8.dp, vertical = 4.dp))
                                 IconButton(onClick = { val videos = sortedVideos; val idx = videos.indexOfFirst { it.fid == currentFile.fid }; if (idx > 0) viewModel.playVideo(context, latestSeries, videos[idx - 1]) }, modifier = Modifier.size(36.dp)) { Icon(Icons.Default.SkipPrevious, null, tint = Color.White, modifier = Modifier.size(24.dp)) }
                                 IconButton(onClick = { togglePlayPause(); pushLocalAction() }, modifier = Modifier.size(40.dp)) { Icon(if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow, null, tint = Color.White, modifier = Modifier.size(28.dp)) }
                                 IconButton(onClick = { val videos = sortedVideos; val idx = videos.indexOfFirst { it.fid == currentFile.fid }; if (idx != -1 && idx < videos.size - 1) viewModel.playVideo(context, latestSeries, videos[idx + 1]) }, modifier = Modifier.size(36.dp)) { Icon(Icons.Default.SkipNext, null, tint = Color.White, modifier = Modifier.size(24.dp)) }
                                 if (isLandscape) AppText(text = if (outroStartMs > 0 && duration > outroStartMs) formatIntroOutro(((duration - outroStartMs) / 1000L).toInt()) else "片尾", color = Color.White, fontSize = 12.sp, modifier = Modifier.combinedClickable(
-                                    onClick = { if (duration > 0 && currentPosition in 1 until duration) { outroStartMs = currentPosition; outroSrc = "manual"; viewModel.saveEpisodeIntroOutro(currentFile.fid, episodeKey, introEndMs, outroStartMs, introSource = introSrc.ifBlank { "manual" }, outroSource = "manual"); warnedFid = null } },
-                                    onLongClick = { outroStartMs = 0L; viewModel.saveEpisodeIntroOutro(currentFile.fid, episodeKey, introEndMs, 0L, introSource = introSrc.ifBlank { "manual" }, outroSource = "manual"); warnedFid = null }
+                                    onClick = { if (duration > 0 && currentPosition in 1 until duration) { outroStartMs = currentPosition; outroSrc = "manual"; viewModel.saveEpisodeIntroOutro(currentFile.fid, episodeKey, introEndMs, outroStartMs, introSource = if (introEndMs > 0L) introSrc.ifBlank { "auto" } else "auto", outroSource = "manual"); warnedFid = null } },
+                                    onLongClick = {
+                                        // 清空只清「当前剧当前季」的片尾，片头原样保留
+                                        viewModel.clearSeasonIntroOutro(latestSeries.title, season, clearIntro = false)
+                                        outroStartMs = 0L; outroSrc = ""; warnedFid = null
+                                    }
                                 ).padding(horizontal = 8.dp, vertical = 4.dp))
                             }
                             if (isLandscape) AppText(text = "选集", color = Color.White, modifier = Modifier.clickable { showEpisodeDrawer = true }.padding(8.dp)) else Spacer(modifier = Modifier.width(32.dp))
@@ -2780,9 +3004,14 @@ fun MediaDetailScreen(
                         val cleanTmdbTitle = tmdbTitle?.replace(Regex("^\\s*第\\s*\\d+\\s*集\\s*"), "")?.trim()
                         val stillUrl = if (e != null) resolveEpisodeStillOf(series, s, e) else null
                         val label = if (e != null && series.category != "电影" && series.videos.size > 1) "第${e}集" + if (!cleanTmdbTitle.isNullOrBlank()) " $cleanTmdbTitle" else "" else if (series.videos.size == 1) series.title else (file.folderPath.lastOrNull() ?: file.name.substringBeforeLast("."))
+                        // 单集（电影/剧场版）没有分集剧照：直接用详情页顶部那张横版背景图当封面，
+                        // 保证是横版而不是竖排海报；确实没有背景图才退回竖版海报（仍按 16:9 居中裁切），
+                        // 两者都没有才保留灰底+播放箭头。
+                        val isSingleVideo = series.videos.size == 1 || series.category == "电影"
+                        val coverUrl = if (isSingleVideo) (series.backdropUrl ?: series.posterUrl) else stillUrl
                         Column(modifier = Modifier.width(160.dp).clickable { onPlay(series, file) }) {
                             Box(modifier = Modifier.fillMaxWidth().aspectRatio(16f / 9f).clip(RoundedCornerShape(8.dp)).background(Color(0xFFE0E0E0)), contentAlignment = Alignment.Center) {
-                                if (stillUrl != null) AsyncImage(model = stillUrl, contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop) else Icon(Icons.Default.PlayArrow, null, tint = Color.White)
+                                if (coverUrl != null) AsyncImage(model = coverUrl, contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop) else Icon(Icons.Default.PlayArrow, null, tint = Color.White)
                             }
                             AppText(text = label, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 4.dp), fontWeight = FontWeight.Bold)
                         }
@@ -2899,9 +3128,10 @@ private fun buildVideoRenderersFactory(context: Context, enableAudioTap: Boolean
     // capabilities 里的声道数只影响「支持哪些编码 / 能否直通」。所以要真降混，必须在 sink 前挂一个混音处理器，
     // 按 AC3 参考系数把 5.1/7.1 混成 2.0 再交给 AudioFlinger（这一步同时绕开了系统那层不可控的降混）。
     val downmixProcessor = if (outputChannels < 6) {
-        // 降混系数加起来会超过 1，遇到响的场景会削顶爆音。按方案乙：整体压 3dB（0.7071）再混，
-        // 保证"不会破音"，代价是降混后音量回到正常水平、不会额外变大。要更响把 0.7071 调大，要更稳调小。
-        val downmixGain = 0.7071f
+        // 之前为了防削顶整体压了 -3dB(0.7071)，实际听感比系统播放器小一截；
+        // 5.1/7.1 的系数本身已按能量分配，不再额外压电平，保持和普通媒体一致的响度。
+        // 2.0 仍是单位矩阵直通，不受影响。
+        val downmixGain = 1.0f
         ChannelMixingAudioProcessor().apply {
             // 注意：只要处理器挂上去，每一种输入声道数都必须有对应矩阵，否则 onConfigure 会抛 UnhandledAudioFormatException。
             // 1~6 用 media3 内置系数（2->2 是单位矩阵，等于直通），7.1(8ch) 内置没有，按 AC3 规则自己配一份。
@@ -3125,4 +3355,92 @@ private fun probeContentLength(url: String, headers: Map<String, String>): Long 
         c.disconnect()
     }
     return 0L
+}
+
+/**
+ * 刷新按钮 + 外圈进度环：
+ * - 空闲：只有静止的刷新图标，没有环、不转；
+ * - 扫描中：灰环底 + 深色弧按进度走，环内显示百分比；
+ * - 完成：圆头勾闪一下，随后回到空闲。
+ */
+@Composable
+private fun LibraryScanButton(
+    isLoading: Boolean,
+    progress: Float,
+    done: Int,
+    total: Int,
+    showDone: Boolean,
+    onClick: () -> Unit,
+) {
+    val animated by animateFloatAsState(
+        targetValue = progress.coerceIn(0f, 1f),
+        animationSpec = tween(durationMillis = 450, easing = FastOutSlowInEasing),
+        label = "scanRing",
+    )
+    Box(
+        modifier = Modifier
+            .size(28.dp)
+            .clip(CircleShape)
+            .clickable(enabled = !isLoading, onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (isLoading || showDone) {
+            Canvas(modifier = Modifier.fillMaxSize().padding(1.5.dp)) {
+                val stroke = 2.dp.toPx()
+                val arcSize = Size(size.width - stroke, size.height - stroke)
+                val topLeft = Offset(stroke / 2, stroke / 2)
+                drawArc(
+                    color = Color(0xFFE2E2E2),
+                    startAngle = -90f,
+                    sweepAngle = 360f,
+                    useCenter = false,
+                    topLeft = topLeft,
+                    size = arcSize,
+                    style = Stroke(width = stroke, cap = StrokeCap.Round),
+                )
+                if (animated > 0f) {
+                    drawArc(
+                        color = Color(0xFF1A1A1A),
+                        startAngle = -90f,
+                        sweepAngle = 360f * animated,
+                        useCenter = false,
+                        topLeft = topLeft,
+                        size = arcSize,
+                        style = Stroke(width = stroke, cap = StrokeCap.Round),
+                    )
+                }
+            }
+        }
+        when {
+            isLoading -> AppText(
+                text = if (total > 0) "${(animated * 100).roundToInt()}%" else "…",
+                color = Color(0xFF1A1A1A),
+                fontSize = 7.sp,
+                fontWeight = FontWeight.Bold,
+            )
+            showDone -> Canvas(modifier = Modifier.size(11.dp)) {
+                val stroke = 2.dp.toPx()
+                drawLine(
+                    color = Color(0xFF1A1A1A),
+                    start = Offset(size.width * 0.18f, size.height * 0.54f),
+                    end = Offset(size.width * 0.42f, size.height * 0.76f),
+                    strokeWidth = stroke,
+                    cap = StrokeCap.Round,
+                )
+                drawLine(
+                    color = Color(0xFF1A1A1A),
+                    start = Offset(size.width * 0.42f, size.height * 0.76f),
+                    end = Offset(size.width * 0.84f, size.height * 0.26f),
+                    strokeWidth = stroke,
+                    cap = StrokeCap.Round,
+                )
+            }
+            else -> Icon(
+                Icons.Default.Refresh,
+                contentDescription = "刷新",
+                tint = Color(0xFF1A1A1A),
+                modifier = Modifier.size(24.dp),
+            )
+        }
+    }
 }

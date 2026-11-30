@@ -25,6 +25,8 @@ object IntroOutroDetector {
         val endMs: Long,
         val score: Float,
         val refFid: String,
+        /** 该集片尾窗口的“结尾参考点”（≈本集时长）：片尾按距结尾聚类时需要 */
+        val timelineEndMs: Long = 0L,
     )
 
     /** 单帧余弦相似度阈值。低于这个值不算“同一段音频”。 */
@@ -100,7 +102,13 @@ object IntroOutroDetector {
 
             val startMs = t.startMs + startCoarse.toLong() * step
             val endMs = t.startMs + endCoarse.toLong() * step
-            val candidate = Segment(startMs.coerceAtLeast(0L), endMs, score, refFid)
+            val candidate = Segment(
+                startMs.coerceAtLeast(0L),
+                endMs,
+                score,
+                refFid,
+                timelineEndMs = target.endMs,
+            )
             // 取“最像”的那一段；分数接近时取更长的那段
             val current = best
             if (current == null ||
@@ -122,7 +130,13 @@ object IntroOutroDetector {
         val startMs = target.startMs + refined.first.toLong() * target.stepMs
         val endMs = target.startMs + refined.second.toLong() * target.stepMs
         if (endMs - startMs < minRunMs || endMs - startMs > maxRunMs) return coarseBest
-        return Segment(startMs.coerceAtLeast(0L), endMs, coarseBest.score, refFid)
+        return Segment(
+            startMs.coerceAtLeast(0L),
+            endMs,
+            coarseBest.score,
+            refFid,
+            timelineEndMs = target.endMs,
+        )
     }
 
     /**
@@ -157,26 +171,50 @@ object IntroOutroDetector {
     /**
      * 多集结论投票：同一区间（起点相差 ≤ [toleranceMs]）至少 2 票才算“稳”。
      * 返回 平均后的段 + 票数。
+     *
+     * [timelineEndMs] 非空时按“距结尾多少秒”聚类：片尾起点在各集的绝对时间
+     * 本来就不一样（每集时长不同），拿绝对 startMs 比永远对不上，片尾就学不到。
      */
     fun consensus(
         segments: List<Segment>,
         toleranceMs: Long = 3000L,
+        byDistanceFromEnd: Boolean = false,
+        outputEndMs: Long = 0L,
     ): Pair<Segment, Int>? {
         if (segments.size < 2) return null
+        fun anchorOf(seg: Segment): Long =
+            if (byDistanceFromEnd && seg.timelineEndMs > 0L) seg.timelineEndMs - seg.startMs
+            else seg.startMs
         val groups = ArrayList<MutableList<Segment>>()
         for (seg in segments) {
             val hit = groups.firstOrNull { g ->
-                val anchor = g.first()
-                kotlin.math.abs(anchor.startMs - seg.startMs) <= toleranceMs
+                val anchor = anchorOf(g.first())
+                kotlin.math.abs(anchor - anchorOf(seg)) <= toleranceMs
             }
             if (hit != null) hit.add(seg) else groups.add(mutableListOf(seg))
         }
         val best = groups.maxByOrNull { it.size } ?: return null
         if (best.size < 2) return null
-        val avgStart = best.sumOf { it.startMs } / best.size
-        val avgEnd = best.sumOf { it.endMs } / best.size
+        val avgStart: Long
+        val avgEnd: Long
+        if (byDistanceFromEnd) {
+            val avgStartDist = best.sumOf { g -> g.timelineEndMs - g.startMs } / best.size
+            val avgEndDist = best.sumOf { g -> g.timelineEndMs - g.endMs } / best.size
+            val end = if (outputEndMs > 0L) outputEndMs else best.first().timelineEndMs
+            avgStart = end - avgStartDist
+            avgEnd = end - avgEndDist
+        } else {
+            avgStart = best.sumOf { it.startMs } / best.size
+            avgEnd = best.sumOf { it.endMs } / best.size
+        }
         val avgScore = best.sumOf { it.score.toDouble() } / best.size
-        return Segment(avgStart, avgEnd, avgScore.toFloat(), best.first().refFid) to best.size
+        return Segment(
+            avgStart,
+            avgEnd,
+            avgScore.toFloat(),
+            best.first().refFid,
+            timelineEndMs = if (outputEndMs > 0L) outputEndMs else best.first().timelineEndMs,
+        ) to best.size
     }
 
     private fun coarsen(profile: EpisodeFeatureProfile): Coarse {

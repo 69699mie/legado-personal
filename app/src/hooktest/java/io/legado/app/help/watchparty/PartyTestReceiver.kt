@@ -54,10 +54,23 @@ object PartyTestCommands {
                     }
                 }
 
+                // 房主拒绝加入：默认拒掉 pending 里的第一个，验证客机「被拒 + 可重新申请」
+                "reject" -> {
+                    val uid = intent.getStringExtra("userId")
+                        ?: WatchPartySession.state.value.pending.firstOrNull()?.userId
+                    if (uid == null) "reject=none" else {
+                        WatchPartySession.reject(uid)
+                        "reject=$uid"
+                    }
+                }
+
                 "leave" -> {
                     WatchPartySession.leaveAndForget()
                     "leave=ok"
                 }
+
+                // 客机被拒后点「重新申请」：等价于 UI 里的 retryJoin
+                "retry" -> "retry=${WatchPartySession.retryJoin()}"
 
                 "speed" -> {
                     val v = intent.getStringExtra("value")?.toFloatOrNull()
@@ -152,6 +165,16 @@ object PartyTestCommands {
                     }
                 }
 
+                // 长按清空语义回归：一次清掉当前剧当前季所有集的片头或片尾，另一项保留
+                "introSeasonClear" -> {
+                    val vm = PartyTestBus.scraper ?: return@runCatching "introSeasonClear vm=null"
+                    val title = intent.getStringExtra("title").orEmpty()
+                    val season = intent.getStringExtra("season")?.toIntOrNull() ?: 1
+                    val clearIntro = intent.getStringExtra("which") != "outro"
+                    val n = vm.clearSeasonIntroOutro(title, season, clearIntro)
+                    "introSeasonClear title=$title season=$season which=${if (clearIntro) "intro" else "outro"} cleared=$n"
+                }
+
                 // 片头片尾存储的探针：dump / clear / set
                 "intro" -> {
                     val repo = org.koin.core.context.GlobalContext.get()
@@ -192,8 +215,9 @@ object PartyTestCommands {
     fun info(): String {
         val s = WatchPartySession.state.value
         return "active=${s.active} host=${s.isHost} conn=${s.connected} appr=${s.approved} " +
-            "code=${s.code} hostLeft=${s.hostLeft} err=${s.error} " +
-            "members=${s.members.map { it.userName }} pending=${s.pending.map { it.userName }} " +
+            "code=${s.code} hostLeft=${s.hostLeft} err=${s.error} reconn=${s.reconnectAttempt} rejected=${s.rejected} " +
+            "members=${s.members.map { "${it.userName}:${it.userId.take(8)}" }} " +
+            "pending=${s.pending.map { "${it.userName}:${it.userId.take(8)}" }} " +
             "speed=${s.remoteSync?.speed} pos=${s.remoteSync?.positionMs} " +
             "show=${s.show?.fid}:${s.show?.episode}"
     }
