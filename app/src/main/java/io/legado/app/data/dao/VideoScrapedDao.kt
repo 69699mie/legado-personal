@@ -15,6 +15,10 @@ interface VideoScrapedDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAll(entities: List<VideoScrapedEntity>)
 
+    /** 单条覆盖写入：后台补标题只动自己被改的那几部，不碰整表 */
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: VideoScrapedEntity)
+
     @Query("DELETE FROM video_scraped_cache")
     suspend fun deleteAll()
 

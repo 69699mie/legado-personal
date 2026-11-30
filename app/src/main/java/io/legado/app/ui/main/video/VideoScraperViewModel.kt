@@ -13,18 +13,24 @@ import io.legado.app.help.video.introoutro.EpisodeAudioStore
 import io.legado.app.help.video.introoutro.EpisodeIntroOutro
 import io.legado.app.help.video.introoutro.EpisodeIntroOutroStore
 import io.legado.app.help.video.LibrarySyncPolicy
+import io.legado.app.help.video.EpisodeTitleRefreshPolicy
+import io.legado.app.help.video.SeasonEpisodeAligner
 import io.legado.app.help.video.VideoSeasonTitle
 import io.legado.app.help.watchparty.WatchPartySession
 import io.legado.app.utils.ParsedVideoName
 import io.legado.app.utils.VideoFileNameParser
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -120,7 +126,9 @@ data class ScrapeCacheItem(
     /** 上次真正请求 TMDB 刮削的时间；0 表示旧缓存，没记录过 */
     val scrapedAt: Long = 0L,
     /** "盘上有这一集但 TMDB 没标题"的重试次数，补上后清零，防止对永远没标题的集反复请求 */
-    val gapAttempts: Int = 0
+    val gapAttempts: Int = 0,
+    /** 上次命中/确认的 TMDB id；0 表示没记录（补标题时先搜一次再回填，之后不再重复搜） */
+    val tmdbId: Int = 0
 )
 
 /** 刮削任务：全量 or 只补新增集 */
@@ -150,6 +158,18 @@ class VideoScraperViewModel(
         private val libraryScanRunning = java.util.concurrent.atomic.AtomicBoolean(false)
         @Volatile
         private var lastLibraryScanAt = 0L
+
+        /** 后台补集标题的单飞门闩：进程内只跑一轮，避免多宿主各起一份 */
+        private val titleRefreshRunning = java.util.concurrent.atomic.AtomicBoolean(false)
+        /** 本轮扫描开始时间：补标题用来避开"扫描正在重刮的那几部"，防止互相覆盖 */
+        @Volatile
+        private var currentScanStartedAt = 0L
+        /** 补标题并发数：启动页期间 2 路够用，进入主页后由系统调度自然提速 */
+        private const val TITLE_REFRESH_CONCURRENCY = 2
+        /** 单轮时长封顶，超了就先收工，剩下的下一轮继续（不会漏，只是晚一点） */
+        private const val TITLE_REFRESH_BUDGET_MS = 120_000L
+        /** 落库互斥：扫描的整表重写和补标题的单条写入不能同时进行 */
+        private val cacheWriteMutex = Mutex()
     }
 
     private val client = OkHttpClient.Builder()
@@ -233,6 +253,9 @@ class VideoScraperViewModel(
 
             fetchQuarkFiles("0")
             if (fids.isNotEmpty()) loadLibraryVideos()
+            // 一启动就把补标题队列拉起来：启动页那一两秒就在干活，进主页时已经补好一批，
+            // 不用等用户点进详情页。全程静默，失败也只是下一轮再试。
+            startBackgroundTitleRefresh()
         }
     }
 
@@ -249,13 +272,216 @@ class VideoScraperViewModel(
     }
 
     private fun saveScrapedCache() {
-        val entities = scrapedCache.map { (id, item) -> item.toEntity(id) }
         viewModelScope.launch(Dispatchers.IO) {
+            // entities 在锁内生成：拿到的永远是最新内存快照，不会把刚补上的标题写回旧值
+            cacheWriteMutex.withLock {
+                try {
+                    videoScrapedDao.replaceAll(scrapedCache.map { (id, item) -> item.toEntity(id) })
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                }
+            }
+        }
+    }
+
+    // ================= 后台自动补集标题 =================
+    // 目标：TMDB 后来才补上的集标题，不用手点、不用重进详情页，App 一启动自己跟上。
+    // 三条硬约束：
+    // 1) 只查「缺标题的那一季」，不整部重刮；
+    // 2) 只补不删：TMDB 这轮没给标题就保留旧值，绝不把已有标题写空；
+    // 3) 不动剧名/海报/简介：只写 seasonEpisodeTitles / seasonEpisodeStills（以及单季剧的旧表），
+    //    避免触发按剧名索引的片头片尾学习数据清理。
+
+    /** 用户刚点开的剧排到最前（P0），下一轮先处理它 */
+    private val titleRefreshPriority = java.util.concurrent.ConcurrentLinkedDeque<String>()
+
+    fun prioritizeTitleRefresh(seriesId: String) {
+        if (seriesId.isBlank()) return
+        titleRefreshPriority.remove(seriesId)
+        titleRefreshPriority.addFirst(seriesId)
+    }
+
+    /**
+     * 启动一轮后台补标题。全程静默：不弹 toast、不挡 UI、不碰播放进度。
+     *
+     * @param force true 时忽略「8 小时一次」的节流（详情页手动触发用）
+     * @param onlySeriesId 只处理这一部（手动触发用），null 表示扫全部缺标题的剧
+     */
+    fun startBackgroundTitleRefresh(force: Boolean = false, onlySeriesId: String? = null) {
+        if (!force && !videoSettingsRepository.autoTitleRefreshEnabled) return
+        if (!titleRefreshRunning.compareAndSet(false, true)) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val startedAt = System.currentTimeMillis()
             try {
-                videoScrapedDao.replaceAll(entities)
+                // 不整体等扫描跑完（那要等网盘目录拉完，标题就补得太晚了）：
+                // 请求阶段可以和扫描并行，只有落库那一下走同一把锁；
+                // 扫描这轮正在重刮的剧先跳过（见下面的 scrapedAt 判断），避免两边写同一部。
+                val apiKey = _uiState.value.tmdbApiKey
+                if (apiKey.isBlank()) return@launch
+                val baseUrl = _uiState.value.tmdbBaseUrl
+                val now = System.currentTimeMillis()
+                val scanStartedAt = currentScanStartedAt
+
+                val candidates = scrapedCache.entries
+                    .filter { (id, _) -> onlySeriesId == null || id == onlySeriesId }
+                    .map { (id, item) -> id to item }
+                    .filter { (_, item) -> item.cachedVideos.isNotEmpty() }
+                    .filter { (_, item) ->
+                        // 扫描正在跑、且这部是本次扫描之后才写的 → 刚被重刮过，让给它
+                        !libraryScanRunning.get() || item.scrapedAt < scanStartedAt
+                    }
+                    .filter { (_, item) ->
+                        val videos = applySeasonOverrides(item.cachedVideos, item)
+                        EpisodeTitleRefreshPolicy.shouldRefresh(
+                            hasGap = hasTitleGap(videos, item.seasonEpisodeTitles, item.episodeTitles),
+                            lastAttemptAt = item.scrapedAt,
+                            noProgressCount = item.gapAttempts,
+                            now = now,
+                            force = force
+                        )
+                    }
+                    .sortedWith(
+                        compareBy(
+                            { (id, _) -> if (titleRefreshPriority.contains(id)) 0 else 1 },
+                            { (_, item) -> item.scrapedAt }
+                        )
+                    )
+
+                if (candidates.isEmpty()) return@launch
+
+                val sem = Semaphore(TITLE_REFRESH_CONCURRENCY)
+                candidates.map { (id, _) ->
+                    async(Dispatchers.IO) {
+                        if (System.currentTimeMillis() - startedAt > TITLE_REFRESH_BUDGET_MS) return@async
+                        sem.withPermit { refreshTitlesOfOne(id, apiKey, baseUrl) }
+                    }
+                }.awaitAll()
             } catch (e: Exception) {
                 e.printStackTrace()
+            } finally {
+                titleRefreshRunning.set(false)
             }
+        }
+    }
+
+    /** 补一部剧的集标题：先拿到 TMDB id，再只请求缺标题的季，按季内顺序对齐后补进来 */
+    private suspend fun refreshTitlesOfOne(id: String, apiKey: String, baseUrl: String) {
+        val item = scrapedCache[id] ?: return
+        val videos = applySeasonOverrides(item.cachedVideos, item)
+        val seasons = videos.map { seasonOf(it) }.distinct().sorted().ifEmpty { listOf(1) }
+        val multiSeason = seasons.size > 1
+
+        var tvId = item.tmdbId
+        if (tvId <= 0) {
+            val query = VideoSeasonTitle.queryOf(item.groupName ?: item.title)
+            val match = searchTmdbWithFallback(query, null, apiKey, baseUrl)
+            if (match == null) {
+                bumpTitleAttempt(id, gained = false)
+                return
+            }
+            tvId = match.id
+        }
+
+        val newTitles = HashMap(item.seasonEpisodeTitles)
+        val newStills = HashMap(item.seasonEpisodeStills)
+        val newEpTitles = HashMap(item.episodeTitles)
+        val newEpStills = HashMap(item.episodeStills)
+        var gained = false
+
+        // 单季剧的旧表（按集号）可能因为历史原因没跟上：先按季集表回填一次，
+        // 否则 hasTitleGap 会一直认为"缺标题"，白白多查好几轮
+        if (!multiSeason) {
+            newTitles.forEach { (k, v) ->
+                val ep = k.substringAfter("_").toIntOrNull()
+                if (ep != null && v.isNotBlank()) newEpTitles.putIfAbsent(ep, v)
+            }
+            newStills.forEach { (k, v) ->
+                val ep = k.substringAfter("_").toIntOrNull()
+                if (ep != null && v.isNotBlank()) newEpStills.putIfAbsent(ep, v)
+            }
+        }
+
+        for (season in seasons) {
+            val diskEps = videos.filter { seasonOf(it) == season }
+                .map { episodeOf(it) }.filter { it > 0 }.distinct().sorted()
+            if (diskEps.isEmpty()) continue
+            val missing = diskEps.filter { newTitles["${season}_$it"].isNullOrBlank() }
+            if (missing.isEmpty()) continue
+
+            val detail = fetchSeasonDetail(tvId, season, apiKey, baseUrl) ?: continue
+            val tmdbEps = detail.second.keys.mapNotNull { it.substringAfter("_").toIntOrNull() }
+            val mapping = SeasonEpisodeAligner.align(diskEps, tmdbEps)
+            var seasonGained = false
+
+            diskEps.forEach { diskEp ->
+                val key = "${season}_$diskEp"
+                if (!newTitles[key].isNullOrBlank()) return@forEach
+                val tmdbEp = mapping[diskEp] ?: return@forEach
+                val tmdbKey = "${season}_$tmdbEp"
+                detail.second[tmdbKey]?.takeIf { it.isNotBlank() }?.let {
+                    newTitles[key] = it
+                    seasonGained = true
+                }
+                detail.third[tmdbKey]?.takeIf { it.isNotBlank() }?.let {
+                    if (newStills[key].isNullOrBlank()) newStills[key] = it
+                }
+            }
+
+            if (seasonGained) {
+                gained = true
+                // 整部剧只有一季时，旧字段（按集号）也一起补，兼容老缓存和历史逻辑
+                if (!multiSeason) {
+                    diskEps.forEach { diskEp ->
+                        val k = "${season}_$diskEp"
+                        newTitles[k]?.takeIf { it.isNotBlank() }?.let { newEpTitles[diskEp] = it }
+                        newStills[k]?.takeIf { it.isNotBlank() }?.let { newEpStills[diskEp] = it }
+                    }
+                }
+            }
+        }
+
+        val updated = item.copy(
+            seasonEpisodeTitles = newTitles,
+            seasonEpisodeStills = newStills,
+            episodeTitles = newEpTitles,
+            episodeStills = newEpStills,
+            tmdbId = tvId,
+            scrapedAt = System.currentTimeMillis(),
+            gapAttempts = EpisodeTitleRefreshPolicy.nextNoProgressCount(gained, item.gapAttempts)
+                .coerceAtMost(8)
+        )
+        scrapedCache[id] = updated
+        runCatching { cacheWriteMutex.withLock { videoScrapedDao.upsert(updated.toEntity(id)) } }
+        if (gained) publishSeriesTitleUpdate(id, updated)
+    }
+
+    /** 搜不到 TMDB / 请求失败也要落一次时间，否则会被当成"从没试过"每轮都重试 */
+    private suspend fun bumpTitleAttempt(id: String, gained: Boolean) {
+        val item = scrapedCache[id] ?: return
+        val updated = item.copy(
+            scrapedAt = System.currentTimeMillis(),
+            gapAttempts = EpisodeTitleRefreshPolicy.nextNoProgressCount(gained, item.gapAttempts)
+                .coerceAtMost(8)
+        )
+        scrapedCache[id] = updated
+        runCatching { cacheWriteMutex.withLock { videoScrapedDao.upsert(updated.toEntity(id)) } }
+    }
+
+    /** 补到标题后只换这一步的数据，详情页/播放页都从 seriesList 派生，Compose 会自动重组出标题 */
+    private suspend fun publishSeriesTitleUpdate(id: String, item: ScrapeCacheItem) {
+        withContext(Dispatchers.Main) {
+            val list = _uiState.value.seriesList.map { s ->
+                if (s.id != id) s else s.copy(
+                    seasonEpisodeTitles = item.seasonEpisodeTitles,
+                    seasonEpisodeStills = item.seasonEpisodeStills,
+                    episodeTitles = item.episodeTitles,
+                    episodeStills = item.episodeStills
+                )
+            }
+            val cur = _uiState.value.currentSeries
+            val newCur = if (cur == null) null
+            else list.find { it.id == cur.id || it.title == cur.title } ?: cur
+            _uiState.update { it.copy(seriesList = list, currentSeries = newCur) }
         }
     }
 
@@ -587,12 +813,14 @@ class VideoScraperViewModel(
         var seasonByName = mapOf<String, Int>()
         var scrapedAt = 0L
         var gapAttempts = 0
+        var tmdbId = 0
         try {
             if (extraData.isNotBlank()) {
                 val json = JSONObject(extraData)
                 seriesPath = json.optString("seriesPath", "")
                 scrapedAt = json.optLong("scrapedAt", 0L)
                 gapAttempts = json.optInt("gapAttempts", 0)
+                tmdbId = json.optInt("tmdbId", 0)
                 json.optJSONObject("seasonOverrideByFid")?.let { obj ->
                     val map = mutableMapOf<String, Int>()
                     obj.keys().forEach { k -> map[k] = obj.optInt(k, 0) }
@@ -626,7 +854,8 @@ class VideoScraperViewModel(
             seasonOverrideByFid = seasonByFid,
             seasonOverrideByName = seasonByName,
             scrapedAt = scrapedAt,
-            gapAttempts = gapAttempts
+            gapAttempts = gapAttempts,
+            tmdbId = tmdbId
         )
     }
 
@@ -690,6 +919,7 @@ class VideoScraperViewModel(
             extraObj.put("seasonOverrideByName", byNameObj)
             extraObj.put("scrapedAt", scrapedAt)
             extraObj.put("gapAttempts", gapAttempts)
+            extraObj.put("tmdbId", tmdbId)
         } catch (e: Exception) { e.printStackTrace() }
 
         return VideoScrapedEntity(
@@ -815,12 +1045,18 @@ class VideoScraperViewModel(
 
     fun selectSeries(series: MediaSeries?) {
         _uiState.update { it.copy(currentSeries = series) }
+        // P0：用户刚点开的这部排到补标题队首，缺标题就顺手补上（有 8 小时节流兜底，不会每次点都请求）
+        series?.let {
+            prioritizeTitleRefresh(it.id)
+            startBackgroundTitleRefresh()
+        }
     }
 
     fun loadLibraryVideos() {
         // 单飞：用原子门闩而不是只看 Job 状态——刷新按钮和回前台自动刷新可能在不同线程同时进来，
         // 只判 isActive 会两边都通过，扫描就并发跑两轮，把缺席计数和缓存写乱
         if (!libraryScanRunning.compareAndSet(false, true)) return
+        currentScanStartedAt = System.currentTimeMillis()
         val cookie = _uiState.value.cookie
         val apiKey = _uiState.value.tmdbApiKey
         val libs = _uiState.value.selectedLibraryFids
@@ -1420,7 +1656,9 @@ class VideoScraperViewModel(
                                 hasTitleGap(newSeries.videos, newSeries.seasonEpisodeTitles, newSeries.episodeTitles) ->
                                     (oldCached?.gapAttempts ?: 0) + 1
                                 else -> 0
-                            }
+                            },
+                            // 记住命中的 TMDB id：后台补标题时直接用它请求季详情，省掉一次搜索
+                            tmdbId = match.id
                         )
                         newSeries
                     } else {
@@ -1588,13 +1826,50 @@ class VideoScraperViewModel(
         return null
     }
 
+    private data class RawSeasonDetail(
+        val detail: SeasonDetail,
+        val titles: Map<String, String>,
+        val stills: Map<String, String>,
+        val episodeNumbers: List<Int>
+    )
+
+    /**
+     * 补齐集标题：中文优先，中文没翻的集再拿一次英文原名。
+     * TMDB 对不少日漫的 zh-CN 集名返回空串，旧逻辑空名直接跳过不落库，
+     * 于是出现"官网明明有标题、App 里就是空的"。
+     */
     private fun fetchSeasonDetail(tvId: Int, season: Int, apiKey: String, baseUrl: String): Triple<SeasonDetail, Map<String, String>, Map<String, String>>? {
+        val primary = fetchSeasonDetailLang(tvId, season, apiKey, baseUrl, "zh-CN") ?: return null
+        val missing = primary.episodeNumbers.filter { primary.titles["${season}_$it"].isNullOrBlank() }
+        if (missing.isEmpty()) return Triple(primary.detail, primary.titles, primary.stills)
+
+        val fallback = fetchSeasonDetailLang(tvId, season, apiKey, baseUrl, "en-US")
+            ?: return Triple(primary.detail, primary.titles, primary.stills)
+        val mergedTitles = HashMap(primary.titles)
+        val mergedStills = HashMap(primary.stills)
+        missing.forEach { ep ->
+            val key = "${season}_$ep"
+            fallback.titles[key]?.takeIf { it.isNotBlank() }?.let { mergedTitles.putIfAbsent(key, it) }
+            fallback.stills[key]?.takeIf { it.isNotBlank() }?.let {
+                if (mergedStills[key].isNullOrBlank()) mergedStills[key] = it
+            }
+        }
+        return Triple(primary.detail, mergedTitles, mergedStills)
+    }
+
+    private fun fetchSeasonDetailLang(
+        tvId: Int,
+        season: Int,
+        apiKey: String,
+        baseUrl: String,
+        language: String
+    ): RawSeasonDetail? {
         val titles = mutableMapOf<String, String>()
         val stills = mutableMapOf<String, String>()
         try {
             val isProxy = baseUrl.contains("quarkalist") || baseUrl.contains("proxy")
             val apiPath = if (isProxy) "/api/3/tv/$tvId/season/$season" else "/3/tv/$tvId/season/$season"
-            val url = "$baseUrl$apiPath?api_key=$apiKey&language=zh-CN"
+            val url = "$baseUrl$apiPath?api_key=$apiKey&language=$language"
             val request = Request.Builder().url(url).build()
             client.newCall(request).execute().use { response ->
                 val body = response.body?.string()
@@ -1608,6 +1883,7 @@ class VideoScraperViewModel(
                     } else null
                     
                     val episodes = json.optJSONArray("episodes")
+                    val epNums = mutableListOf<Int>()
                     if (episodes != null) {
                         for (i in 0 until episodes.length()) {
                             val ep = episodes.getJSONObject(i)
@@ -1615,6 +1891,7 @@ class VideoScraperViewModel(
                             val epName = ep.optString("name")
                             val stillPath = ep.optString("still_path")
                             if (epNum > 0) {
+                                epNums.add(epNum)
                                 val key = "${season}_${epNum}"
                                 if (epName.isNotBlank()) titles[key] = epName
                                 if (stillPath.isNotBlank() && stillPath != "null") {
@@ -1623,7 +1900,12 @@ class VideoScraperViewModel(
                             }
                         }
                     }
-                    return Triple(SeasonDetail(seasonPosterUrl, seasonOverview), titles, stills)
+                    return RawSeasonDetail(
+                        detail = SeasonDetail(seasonPosterUrl, seasonOverview),
+                        titles = titles,
+                        stills = stills,
+                        episodeNumbers = epNums
+                    )
                 }
             }
         } catch (e: Exception) {}
@@ -1947,7 +2229,12 @@ class VideoScraperViewModel(
             cachedVideos = series.videos,
             seriesPath = old?.seriesPath ?: series.id.substringBeforeLast("#", ""),
             seasonOverrideByFid = byFid,
-            seasonOverrideByName = byName
+            seasonOverrideByName = byName,
+            // 手动改海报/季号不等于重新刮过：保留刮削时间和 TMDB id，
+            // 否则每次手改都会被当成"从没刮过"，后台补标题又要重搜一遍
+            scrapedAt = old?.scrapedAt ?: 0L,
+            gapAttempts = old?.gapAttempts ?: 0,
+            tmdbId = old?.tmdbId ?: 0
         )
     }
 

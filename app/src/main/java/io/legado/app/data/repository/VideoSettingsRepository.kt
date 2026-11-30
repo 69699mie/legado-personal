@@ -49,6 +49,11 @@ class VideoSettingsRepository(context: Context) {
         get() = prefs.getBoolean("auto_intro_outro", true)
         set(value) { prefs.edit().putBoolean("auto_intro_outro", value).apply() }
 
+    /** 后台自动补集标题（默认开：启动后悄悄补齐 TMDB 后来才有的集数标题；只补不删）。 */
+    var autoTitleRefreshEnabled: Boolean
+        get() = prefs.getBoolean("auto_title_refresh", true)
+        set(value) { prefs.edit().putBoolean("auto_title_refresh", value).apply() }
+
     var proxyThreads: Int
         get() = prefs.getInt("proxy_threads", 6)
         set(value) { prefs.edit().putInt("proxy_threads", value).apply() }
