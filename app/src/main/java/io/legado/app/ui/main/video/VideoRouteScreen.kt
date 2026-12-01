@@ -3009,16 +3009,6 @@ fun MediaDetailScreen(
             Row(modifier = Modifier.fillMaxWidth().padding(start = 16.dp, top = 24.dp, bottom = 8.dp, end = 16.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 AppText(text = "剧集/视频列表", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    // 兜底入口：自动补标题是按 8 小时节流的，想立刻拉一次就点这里
-                    AppText(
-                        text = "刷新标题",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Color(0xFF4A90E2),
-                        modifier = Modifier.padding(end = 12.dp).clickable {
-                            viewModel.startBackgroundTitleRefresh(force = true, onlySeriesId = series.id)
-                            Toast.makeText(context, "正在后台刷新本剧集标题", Toast.LENGTH_SHORT).show()
-                        }
-                    )
                     if (currentSeasonVideos.size > 10) AppText(text = "共 ${currentSeasonVideos.size} 集，查看全部 >", style = MaterialTheme.typography.bodySmall, color = Color.Gray, modifier = Modifier.clickable { showAllEpisodesDialog = true })
                 }
             }

@@ -15,10 +15,18 @@ import io.legado.app.help.video.introoutro.EpisodeIntroOutroStore
 import io.legado.app.help.video.LibrarySyncPolicy
 import io.legado.app.help.video.EpisodeTitleRefreshPolicy
 import io.legado.app.help.video.SeasonEpisodeAligner
+import io.legado.app.help.video.SeasonMappingPlanner
+import io.legado.app.help.video.DiskEpisode
+import io.legado.app.help.video.TmdbSeasonInfo
+import io.legado.app.help.video.EpisodeTitlePlaceholder
+import io.legado.app.help.video.ExpectedType
+import io.legado.app.help.video.TmdbCandidate
+import io.legado.app.help.video.TmdbMatchScorer
 import io.legado.app.help.video.VideoSeasonTitle
 import io.legado.app.help.watchparty.WatchPartySession
 import io.legado.app.utils.ParsedVideoName
 import io.legado.app.utils.VideoFileNameParser
+import splitties.init.appCtx
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -39,6 +47,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.io.IOException
 import java.net.URLEncoder
 import java.text.Collator
@@ -128,7 +137,13 @@ data class ScrapeCacheItem(
     /** "盘上有这一集但 TMDB 没标题"的重试次数，补上后清零，防止对永远没标题的集反复请求 */
     val gapAttempts: Int = 0,
     /** 上次命中/确认的 TMDB id；0 表示没记录（补标题时先搜一次再回填，之后不再重复搜） */
-    val tmdbId: Int = 0
+    val tmdbId: Int = 0,
+    /**
+     * 剧级季号：手动「改海报 → 选第几季」时写入，0 表示没指定过。
+     * 逐条季号（fid/文件名）只认当时那批文件，盘上新增的第 219 集对不上就会回落成第 1 季、
+     * 去第一季要第 219 集永远要不到。这里存一份剧级季号，给所有没有逐条记录的文件兜底。
+     */
+    val forcedSeason: Int = 0
 )
 
 /** 刮削任务：全量 or 只补新增集 */
@@ -256,6 +271,11 @@ class VideoScraperViewModel(
             // 一启动就把补标题队列拉起来：启动页那一两秒就在干活，进主页时已经补好一批，
             // 不用等用户点进详情页。全程静默，失败也只是下一轮再试。
             startBackgroundTitleRefresh()
+            // 一次性季映射体检：只读，不改任何数据，产物写到 files/title_diag.txt
+            maybeRunTitleDiagnosis(
+                _uiState.value.tmdbApiKey,
+                _uiState.value.tmdbBaseUrl
+            )
         }
     }
 
@@ -269,6 +289,214 @@ class VideoScraperViewModel(
         val cleanName = fileName.replace(Regex("\\d{3,4}[pP]", RegexOption.IGNORE_CASE), "").replace(Regex("\\d{4}"), "")
         val numMatch = Regex("(?<!\\d)(\\d{1,4})(?!\\d)").find(cleanName)
         return numMatch?.groupValues?.get(1)?.toIntOrNull() ?: 0
+    }
+
+    // ================= 一次性诊断：季映射体检（只读，不改任何数据） =================
+    // 目的：在不碰写入路径的前提下，算出每部剧会选中哪一季、能补多少集、还有多少注定补不上。
+    // 触发：files/title_diag_v1.done 不存在时自动跑一次；放一个 files/run_title_diag 可强制再跑。
+    // 产物：files/title_diag.txt，用 adb pull 取。
+    // 约束：只发 GET、只读内存缓存，不写数据库、不改 cachedVideos、不改任何标题。
+
+    private data class DiagRow(
+        val title: String,
+        val diskCount: Int,
+        val diskStruct: String,
+        val seasonList: String,
+        val target: String,
+        val branch: String,
+        val hasTitle: Int,
+        val fillable: Int,
+        val stillEmpty: Int,
+        val tvId: Int,
+        val risks: List<String>
+    )
+
+    private fun maybeRunTitleDiagnosis(apiKey: String, baseUrl: String) {
+        // 这是给验证包做的体检工具：正式包(TEST_HOOKS=false)一律不跑，
+        // 免得首次安装就白发几十个请求、还在 files 目录留报告。
+        if (!io.legado.app.BuildConfig.TEST_HOOKS) return
+        if (apiKey.isBlank()) return
+        val filesDir = appCtx.filesDir
+        val done = File(filesDir, "title_diag_v1.done")
+        if (done.exists() && !File(filesDir, "run_title_diag").exists()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val rows = ArrayList<DiagRow>()
+            try {
+                val items = scrapedCache.entries
+                    .filter { it.value.cachedVideos.isNotEmpty() }
+                    .sortedBy { it.value.title }
+                items.forEachIndexed { index, entry ->
+                    val row = try {
+                        diagOne(entry.value, apiKey, baseUrl)
+                    } catch (e: Exception) {
+                        DiagRow(
+                            title = entry.value.title,
+                            diskCount = 0, diskStruct = "", seasonList = "", target = "",
+                            branch = "异常", hasTitle = 0, fillable = 0, stillEmpty = 0,
+                            tvId = entry.value.tmdbId,
+                            risks = listOf(e.message ?: "解析失败")
+                        )
+                    }
+                    rows.add(row)
+                    if ((index + 1) % 20 == 0) writeDiagFile(filesDir, rows, items.size, true)
+                }
+                writeDiagFile(filesDir, rows, items.size, false)
+            } catch (e: Exception) {
+                e.printStackTrace()
+                writeDiagFile(filesDir, rows, scrapedCache.size, false)
+            } finally {
+                runCatching { done.writeText(System.currentTimeMillis().toString()) }
+            }
+        }
+    }
+
+    private suspend fun diagOne(item: ScrapeCacheItem, apiKey: String, baseUrl: String): DiagRow {
+        val videos = applySeasonOverrides(item.cachedVideos, item)
+        val diskEps = videos.mapNotNull { f ->
+            val ep = episodeOf(f)
+            if (ep > 0) DiskEpisode(seasonOf(f), ep) else null
+        }.distinct()
+        val diskSeasonNumbers = diskEps.map { it.season }.distinct().sorted()
+        val multi = diskSeasonNumbers.size > 1
+        val hasTitle = diskEps.count { d ->
+            EpisodeTitlePlaceholder.hasTitle(item.seasonEpisodeTitles["${d.season}_${d.episode}"]) ||
+                (!multi && EpisodeTitlePlaceholder.hasTitle(item.episodeTitles[d.episode]))
+        }
+        val struct = when {
+            diskSeasonNumbers.isEmpty() -> "-"
+            multi -> diskSeasonNumbers.joinToString("/") { "S$it" }
+            else -> "单季(全${diskSeasonNumbers.first()})"
+        }
+
+        var tvId = item.tmdbId
+        var isMovie = false
+        val query = VideoSeasonTitle.queryOf(item.groupName ?: item.title)
+        // 体检时总是重搜一次：验证"现在的匹配规则会选中谁"，但不改缓存里的 id，
+        // 这样能看出历史错配（缓存是电影 id、重搜是正片 id）
+        val searched = tmdbSemaphore.withPermit {
+            searchTmdbForSeries(
+                query, null, diskEps.size, apiKey, baseUrl,
+                TmdbMatchScorer.expectedTypeOf(item.category)
+            )
+        }
+        val searchNote = when {
+            item.tmdbId <= 0 -> null
+            searched == null -> "重搜无匹配（缓存 ${item.tmdbId}）"
+            searched.id != item.tmdbId -> "重搜命中 ${searched.id}、缓存 ${item.tmdbId}"
+            else -> null
+        }
+        if (tvId <= 0) {
+            if (searched != null) {
+                tvId = searched.id
+                isMovie = searched.mediaType == "movie"
+            }
+        }
+        if (tvId <= 0) {
+            return DiagRow(
+                item.title, diskEps.size, struct, "-", "-", "未搜到",
+                hasTitle, 0, diskEps.size - hasTitle, 0,
+                listOf("TMDB 搜不到该剧")
+            )
+        }
+        if (isMovie) {
+            return DiagRow(
+                item.title, diskEps.size, struct, "-", "-", "电影",
+                hasTitle, 0, diskEps.size - hasTitle, tvId,
+                listOf("movie 类型，不参与集标题") + listOfNotNull(searchNote)
+            )
+        }
+
+        val seasons = tmdbSemaphore.withPermit { fetchTvSeasons(tvId, apiKey, baseUrl) }
+        if (seasons.isEmpty()) {
+            return DiagRow(
+                item.title, diskEps.size, struct, "-", "-", "无季清单",
+                hasTitle, 0, diskEps.size - hasTitle, tvId,
+                listOf("tv/{id} 没返回 seasons") + listOfNotNull(searchNote)
+            )
+        }
+
+        val plan = SeasonMappingPlanner.plan(diskEps, seasons, item.forcedSeason)
+        val fillable = plan.mapping.keys.count { d ->
+            !EpisodeTitlePlaceholder.hasTitle(item.seasonEpisodeTitles["${d.season}_${d.episode}"]) &&
+                (multi || !EpisodeTitlePlaceholder.hasTitle(item.episodeTitles[d.episode]))
+        }
+        val stillEmpty = diskEps.size - hasTitle - fillable
+        return DiagRow(
+            title = item.title,
+            diskCount = diskEps.size,
+            diskStruct = struct,
+            seasonList = seasons.joinToString(" ") { "S${it.seasonNumber}:${it.episodeCount}" },
+            target = if (plan.targetSeasons.isEmpty()) "-"
+            else plan.targetSeasons.joinToString(",") { "S$it" },
+            branch = plan.branchLabel,
+            hasTitle = hasTitle,
+            fillable = fillable,
+            stillEmpty = stillEmpty,
+            tvId = tvId,
+            risks = plan.risks + listOfNotNull(searchNote)
+        )
+    }
+
+    private fun writeDiagFile(filesDir: File, rows: List<DiagRow>, total: Int, partial: Boolean) {
+        val sb = StringBuilder()
+        sb.appendLine("# 标题季映射诊断（${if (partial) "进行中" else "完成"}）")
+        sb.appendLine("# 生成时间 ${System.currentTimeMillis()}")
+        sb.appendLine("# 库内剧数 $total  已诊断 ${rows.size}")
+        val branchCount = rows.groupingBy { it.branch }.eachCount()
+        sb.appendLine(
+            "# 分支命中 " + branchCount.entries.sortedByDescending { it.value }
+                .joinToString("  ") { "${it.key}=${it.value}" }
+        )
+        val broken = rows.count { it.hasTitle + it.fillable + it.stillEmpty != it.diskCount }
+        sb.appendLine("# 闭合校验不成立 $broken 部")
+        sb.appendLine("# 列：剧名\t盘上集数\t盘上季结构\tTMDB季清单\t选中季\t分支\t已有标题\t预计可补\t注定仍空\ttmdbId\t风险")
+        rows.forEach { r ->
+            sb.appendLine(
+                listOf(
+                    r.title,
+                    r.diskCount.toString(),
+                    r.diskStruct,
+                    r.seasonList,
+                    r.target,
+                    r.branch,
+                    r.hasTitle.toString(),
+                    r.fillable.toString(),
+                    r.stillEmpty.toString(),
+                    r.tvId.toString(),
+                    r.risks.joinToString("；")
+                ).joinToString("\t")
+            )
+        }
+        runCatching { File(filesDir, "title_diag.txt").writeText(sb.toString()) }
+    }
+
+    /** 只读剧详情，取正片季清单（season_number / episode_count），特别篇交给规划器过滤 */
+    private fun fetchTvSeasons(tvId: Int, apiKey: String, baseUrl: String): List<TmdbSeasonInfo> = try {
+        val isProxy = baseUrl.contains("quarkalist") || baseUrl.contains("proxy")
+        val apiPath = if (isProxy) "/api/3/tv/$tvId" else "/3/tv/$tvId"
+        val url = "$baseUrl$apiPath?api_key=$apiKey&language=zh-CN"
+        client.newCall(Request.Builder().url(url).build()).execute().use { response ->
+            val body = response.body?.string()
+            val arr = if (body.isNullOrBlank()) null else JSONObject(body).optJSONArray("seasons")
+            if (arr == null) {
+                emptyList()
+            } else {
+                (0 until arr.length()).mapNotNull { i ->
+                    val obj = arr.optJSONObject(i) ?: return@mapNotNull null
+                    val num = obj.optInt("season_number", -1)
+                    val count = obj.optInt("episode_count", 0)
+                    if (num < 0 || count <= 0) null
+                    else TmdbSeasonInfo(
+                        seasonNumber = num,
+                        episodeCount = count,
+                        airDate = obj.optString("air_date")
+                            .takeIf { it.isNotBlank() && it != "null" }
+                    )
+                }
+            }
+        }
+    } catch (e: Exception) {
+        emptyList()
     }
 
     private fun saveScrapedCache() {
@@ -306,10 +534,11 @@ class VideoScraperViewModel(
      *
      * @param force true 时忽略「8 小时一次」的节流（详情页手动触发用）
      * @param onlySeriesId 只处理这一部（手动触发用），null 表示扫全部缺标题的剧
+     * @return 是否真的启动了。false = 开关没开 / 已经有一轮在跑，调用方别提示"正在刷新"骗人
      */
-    fun startBackgroundTitleRefresh(force: Boolean = false, onlySeriesId: String? = null) {
-        if (!force && !videoSettingsRepository.autoTitleRefreshEnabled) return
-        if (!titleRefreshRunning.compareAndSet(false, true)) return
+    fun startBackgroundTitleRefresh(force: Boolean = false, onlySeriesId: String? = null): Boolean {
+        if (!force && !videoSettingsRepository.autoTitleRefreshEnabled) return false
+        if (!titleRefreshRunning.compareAndSet(false, true)) return false
         viewModelScope.launch(Dispatchers.IO) {
             val startedAt = System.currentTimeMillis()
             try {
@@ -362,6 +591,7 @@ class VideoScraperViewModel(
                 titleRefreshRunning.set(false)
             }
         }
+        return true
     }
 
     /** 补一部剧的集标题：先拿到 TMDB id，再只请求缺标题的季，按季内顺序对齐后补进来 */
@@ -372,9 +602,10 @@ class VideoScraperViewModel(
         val multiSeason = seasons.size > 1
 
         var tvId = item.tmdbId
+        val query = VideoSeasonTitle.queryOf(item.groupName ?: item.title)
+        val expectedType = TmdbMatchScorer.expectedTypeOf(item.category)
         if (tvId <= 0) {
-            val query = VideoSeasonTitle.queryOf(item.groupName ?: item.title)
-            val match = searchTmdbWithFallback(query, null, apiKey, baseUrl)
+            val match = searchTmdbForSeries(query, null, videos.size, apiKey, baseUrl, expectedType)
             if (match == null) {
                 bumpTitleAttempt(id, gained = false)
                 return
@@ -393,7 +624,7 @@ class VideoScraperViewModel(
         if (!multiSeason) {
             newTitles.forEach { (k, v) ->
                 val ep = k.substringAfter("_").toIntOrNull()
-                if (ep != null && v.isNotBlank()) newEpTitles.putIfAbsent(ep, v)
+                if (ep != null && EpisodeTitlePlaceholder.hasTitle(v)) newEpTitles.putIfAbsent(ep, v)
             }
             newStills.forEach { (k, v) ->
                 val ep = k.substringAfter("_").toIntOrNull()
@@ -401,40 +632,96 @@ class VideoScraperViewModel(
             }
         }
 
-        for (season in seasons) {
-            val diskEps = videos.filter { seasonOf(it) == season }
-                .map { episodeOf(it) }.filter { it > 0 }.distinct().sorted()
-            if (diskEps.isEmpty()) continue
-            val missing = diskEps.filter { newTitles["${season}_$it"].isNullOrBlank() }
-            if (missing.isEmpty()) continue
+        // 先算清「盘上集号 → TMDB 季集号」再抓：只按盘上季号直抓，遇到 TMDB 分季或盘上集号不从 1 起就会错位
+        val diskEpisodes = videos.mapNotNull { v ->
+            val ep = episodeOf(v)
+            if (ep > 0) DiskEpisode(seasonOf(v), ep) else null
+        }
+        var tvSeasons = fetchTvSeasons(tvId, apiKey, baseUrl)
+        if (tvSeasons.isEmpty() && item.tmdbId > 0) {
+            // 缓存里存的 id 可能是同名的电影（早期搜「斗破苍穹」就记成了剧场版 1599184）：
+            // /tv/{id} 拿不到季清单，这里重搜一次剧集把它换掉，否则这部剧永远补不上。
+            val retry = searchTmdbForSeries(query, null, videos.size, apiKey, baseUrl, expectedType)
+            if (retry != null && retry.id != tvId) {
+                tvId = retry.id
+                tvSeasons = fetchTvSeasons(tvId, apiKey, baseUrl)
+            }
+        }
+        val plan = if (tvSeasons.isEmpty()) null
+        else SeasonMappingPlanner.plan(diskEpisodes, tvSeasons, item.forcedSeason)
 
-            val detail = fetchSeasonDetail(tvId, season, apiKey, baseUrl) ?: continue
-            val tmdbEps = detail.second.keys.mapNotNull { it.substringAfter("_").toIntOrNull() }
-            val mapping = SeasonEpisodeAligner.align(diskEps, tmdbEps)
-            var seasonGained = false
-
-            diskEps.forEach { diskEp ->
-                val key = "${season}_$diskEp"
-                if (!newTitles[key].isNullOrBlank()) return@forEach
-                val tmdbEp = mapping[diskEp] ?: return@forEach
-                val tmdbKey = "${season}_$tmdbEp"
-                detail.second[tmdbKey]?.takeIf { it.isNotBlank() }?.let {
-                    newTitles[key] = it
-                    seasonGained = true
+        if (plan != null && plan.mapping.isNotEmpty()) {
+            val loadedTvSeasons = mutableMapOf<Int, Triple<SeasonDetail, Map<String, String>, Map<String, String>>?>()
+            plan.mapping.entries.groupBy { it.value.first }.forEach { (tmdbSeason, entries) ->
+                // 只查真正还缺标题的集：整季都没缺口就一个请求都不发
+                val pending = entries.filter {
+                    !EpisodeTitlePlaceholder.hasTitle(newTitles["${it.key.season}_${it.key.episode}"])
                 }
-                detail.third[tmdbKey]?.takeIf { it.isNotBlank() }?.let {
-                    if (newStills[key].isNullOrBlank()) newStills[key] = it
+                if (pending.isEmpty()) return@forEach
+                val detail = loadedTvSeasons.getOrPut(tmdbSeason) {
+                    fetchSeasonDetail(tvId, tmdbSeason, apiKey, baseUrl)
+                } ?: return@forEach
+                var seasonGained = false
+                pending.forEach { entry ->
+                    val diskKey = "${entry.key.season}_${entry.key.episode}"
+                    val tmdbKey = "${entry.value.first}_${entry.value.second}"
+                    detail.second[tmdbKey]?.takeIf { EpisodeTitlePlaceholder.hasTitle(it) }?.let {
+                        newTitles[diskKey] = it
+                        seasonGained = true
+                    }
+                    detail.third[tmdbKey]?.takeIf { it.isNotBlank() }?.let {
+                        if (newStills[diskKey].isNullOrBlank()) newStills[diskKey] = it
+                    }
+                }
+                if (seasonGained) {
+                    gained = true
+                    // 整部剧只有一季时，旧字段（按集号）也一起补，兼容老缓存和历史逻辑
+                    if (!multiSeason) {
+                        pending.forEach { entry ->
+                            val diskKey = "${entry.key.season}_${entry.key.episode}"
+                            newTitles[diskKey]?.takeIf { it.isNotBlank() }?.let { newEpTitles[entry.key.episode] = it }
+                            newStills[diskKey]?.takeIf { it.isNotBlank() }?.let { newEpStills[entry.key.episode] = it }
+                        }
+                    }
                 }
             }
+        } else if (plan == null) {
+            // 拿不到 TMDB 季清单（没网/接口失败）：退回旧的按季直抓，不让能力倒退
+            for (season in seasons) {
+                val diskEps = videos.filter { seasonOf(it) == season }
+                    .map { episodeOf(it) }.filter { it > 0 }.distinct().sorted()
+                if (diskEps.isEmpty()) continue
+                val missing = diskEps.filter { newTitles["${season}_$it"].isNullOrBlank() }
+                if (missing.isEmpty()) continue
 
-            if (seasonGained) {
-                gained = true
-                // 整部剧只有一季时，旧字段（按集号）也一起补，兼容老缓存和历史逻辑
-                if (!multiSeason) {
-                    diskEps.forEach { diskEp ->
-                        val k = "${season}_$diskEp"
-                        newTitles[k]?.takeIf { it.isNotBlank() }?.let { newEpTitles[diskEp] = it }
-                        newStills[k]?.takeIf { it.isNotBlank() }?.let { newEpStills[diskEp] = it }
+                val detail = fetchSeasonDetail(tvId, season, apiKey, baseUrl) ?: continue
+                val tmdbEps = detail.second.keys.mapNotNull { it.substringAfter("_").toIntOrNull() }
+                val mapping = SeasonEpisodeAligner.align(diskEps, tmdbEps)
+                var seasonGained = false
+
+                diskEps.forEach { diskEp ->
+                    val key = "${season}_$diskEp"
+                    if (!newTitles[key].isNullOrBlank()) return@forEach
+                    val tmdbEp = mapping[diskEp] ?: return@forEach
+                    val tmdbKey = "${season}_$tmdbEp"
+                    detail.second[tmdbKey]?.takeIf { EpisodeTitlePlaceholder.hasTitle(it) }?.let {
+                        newTitles[key] = it
+                        seasonGained = true
+                    }
+                    detail.third[tmdbKey]?.takeIf { it.isNotBlank() }?.let {
+                        if (newStills[key].isNullOrBlank()) newStills[key] = it
+                    }
+                }
+
+                if (seasonGained) {
+                    gained = true
+                    // 整部剧只有一季时，旧字段（按集号）也一起补，兼容老缓存和历史逻辑
+                    if (!multiSeason) {
+                        diskEps.forEach { diskEp ->
+                            val k = "${season}_$diskEp"
+                            newTitles[k]?.takeIf { it.isNotBlank() }?.let { newEpTitles[diskEp] = it }
+                            newStills[k]?.takeIf { it.isNotBlank() }?.let { newEpStills[diskEp] = it }
+                        }
                     }
                 }
             }
@@ -605,8 +892,11 @@ class VideoScraperViewModel(
         sEpTitles: Map<String, String>,
         epTitles: Map<Int, String>
     ): Boolean {
-        // 完全没有任何集标题（电影、或还没刮到季集信息）时不算缺口，避免对电影反复重刮
-        if (sEpTitles.isEmpty() && epTitles.isEmpty()) return false
+        // 完全没有任何集标题时：电影/单集不重刮（避免反复空转）；
+        // 但多集剧要算缺口，否则一旦整部剧被误判成电影、一条标题都没写进去，就永远补不上
+        if (sEpTitles.isEmpty() && epTitles.isEmpty()) {
+            return videos.count { episodeOf(it) > 0 } > 3
+        }
         val multiSeason = videos.map { seasonOf(it) }.distinct().size > 1
         return videos.any { f ->
             val ep = episodeOf(f)
@@ -615,8 +905,8 @@ class VideoScraperViewModel(
             } else {
                 val s = seasonOf(f)
                 val bySeason = sEpTitles["${s}_${ep}"]
-                if (!bySeason.isNullOrBlank()) false
-                else if (!multiSeason) epTitles[ep].isNullOrBlank()
+                if (EpisodeTitlePlaceholder.hasTitle(bySeason)) false
+                else if (!multiSeason) !EpisodeTitlePlaceholder.hasTitle(epTitles[ep])
                 else true
             }
         }
@@ -625,11 +915,16 @@ class VideoScraperViewModel(
     /** 应用手动季号（fid 与文件名双键，任一命中即用），旧缓存无此映射时原样返回 */
     private fun applySeasonOverrides(videos: List<QuarkFile>, cached: ScrapeCacheItem?): List<QuarkFile> {
         if (cached == null) return videos
-        if (cached.seasonOverrideByFid.isEmpty() && cached.seasonOverrideByName.isEmpty()) return videos
+        val hasMap = cached.seasonOverrideByFid.isNotEmpty() || cached.seasonOverrideByName.isNotEmpty()
+        if (!hasMap && cached.forcedSeason <= 0) return videos
         return videos.map { v ->
             val byName = cached.seasonOverrideByName[normalizeVideoName(v.name)]
             val byFid = cached.seasonOverrideByFid[v.fid]
+            // 逐条记录优先；盘上新增的集没有逐条记录时，用剧级季号兜底。
+            // 只在文件自身解析不出有效季（无季目录）时才兜底，真有分季目录的仍以文件为准。
+            val own = v.parsedInfo?.season ?: 0
             val target = byFid ?: byName
+                ?: cached.forcedSeason.takeIf { it > 0 && own <= 1 }
             if (target == null) v
             else v.copy(parsedInfo = (v.parsedInfo ?: ParsedVideoName(v.name)).copy(season = target))
         }
@@ -814,6 +1109,7 @@ class VideoScraperViewModel(
         var scrapedAt = 0L
         var gapAttempts = 0
         var tmdbId = 0
+        var forcedSeason = 0
         try {
             if (extraData.isNotBlank()) {
                 val json = JSONObject(extraData)
@@ -821,6 +1117,7 @@ class VideoScraperViewModel(
                 scrapedAt = json.optLong("scrapedAt", 0L)
                 gapAttempts = json.optInt("gapAttempts", 0)
                 tmdbId = json.optInt("tmdbId", 0)
+                forcedSeason = json.optInt("forcedSeason", 0)
                 json.optJSONObject("seasonOverrideByFid")?.let { obj ->
                     val map = mutableMapOf<String, Int>()
                     obj.keys().forEach { k -> map[k] = obj.optInt(k, 0) }
@@ -855,7 +1152,8 @@ class VideoScraperViewModel(
             seasonOverrideByName = seasonByName,
             scrapedAt = scrapedAt,
             gapAttempts = gapAttempts,
-            tmdbId = tmdbId
+            tmdbId = tmdbId,
+            forcedSeason = forcedSeason
         )
     }
 
@@ -920,6 +1218,7 @@ class VideoScraperViewModel(
             extraObj.put("scrapedAt", scrapedAt)
             extraObj.put("gapAttempts", gapAttempts)
             extraObj.put("tmdbId", tmdbId)
+            if (forcedSeason > 0) extraObj.put("forcedSeason", forcedSeason)
         } catch (e: Exception) { e.printStackTrace() }
 
         return VideoScrapedEntity(
@@ -1539,7 +1838,10 @@ class VideoScraperViewModel(
                         series.groupName ?: series.originalParsedTitle
                     )
 
-                    val match = searchTmdbWithFallback(searchTitle, series.year, apiKey, baseUrl)
+                    val match = searchTmdbForSeries(
+                        searchTitle, series.year, series.videos.size, apiKey, baseUrl,
+                        TmdbMatchScorer.expectedTypeOf(series.category)
+                    )
                     if (match != null) {
                         // 标题 = TMDB 原名 + 目录的季后缀（" 第一季"）；后缀没了就只用原名
                         var finalTitle = VideoSeasonTitle.withSeasonSuffix(
@@ -1575,34 +1877,73 @@ class VideoScraperViewModel(
                         }
 
                         if (match.mediaType != "movie") {
-                            val allSeasons = series.videos.map { seasonOf(it) }.distinct().sorted()
-                            val targetSeasons = if (task.full) {
-                                if (allSeasons.isEmpty()) listOf(1) else allSeasons
-                            } else {
-                                task.newEpisodeKeys.mapNotNull { it.substringBefore("_").toIntOrNull() }
-                                    .distinct().sorted().ifEmpty { allSeasons }
+                            // 盘上集号 → TMDB 季集号，先算清楚再抓。
+                            // 旧逻辑直接把盘上解析出的季号当 TMDB 季号去抓，抓到什么键就写什么键，
+                            // 一旦「目录没写季号但 TMDB 分了季」或「盘上集号不从 1 起」，整部就会错位。
+                            val diskEpisodes = series.videos.mapNotNull { v ->
+                                val ep = episodeOf(v)
+                                if (ep > 0) DiskEpisode(seasonOf(v), ep) else null
                             }
-                            for (season in targetSeasons) {
-                                val detail = fetchSeasonDetail(match.id, season, apiKey, baseUrl)
-                                if (detail != null) {
-                                    seasonDetails[season] = detail.first
-                                    if (task.full) {
-                                        sEpTitles.putAll(detail.second)
-                                        sEpStills.putAll(detail.third)
-                                    } else {
-                                        // 增量：只补新增集，已刮过的集标题一个都不重写
-                                        detail.second.forEach { (k, v) -> if (task.newEpisodeKeys.contains(k)) sEpTitles[k] = v }
-                                        detail.third.forEach { (k, v) -> if (task.newEpisodeKeys.contains(k)) sEpStills[k] = v }
-                                    }
-                                    // 旧字段（按集号）只在"整部剧只有一个季"时才写，避免多季串标题
-                                    if (allSeasons.size <= 1) {
-                                        detail.second.forEach { (k, v) ->
-                                            val epNum = k.substringAfter("_").toIntOrNull()
-                                            if (epNum != null && (task.full || task.newEpisodeKeys.contains(k))) epTitles[epNum] = v
+                            val diskSeasonCount = diskEpisodes.map { it.season }.distinct().size
+                            val tvSeasons = fetchTvSeasons(match.id, apiKey, baseUrl)
+                            val plan = if (tvSeasons.isEmpty()) null else SeasonMappingPlanner.plan(
+                                diskEpisodes, tvSeasons, oldCached?.forcedSeason ?: 0
+                            )
+                            if (plan != null && plan.mapping.isNotEmpty()) {
+                                // 整部重刮处理全部集；增量只处理这次新增的集
+                                val targets = if (task.full) plan.mapping
+                                else plan.mapping.filterKeys {
+                                    task.newEpisodeKeys.contains("${it.season}_${it.episode}")
+                                }
+                                val loaded = mutableMapOf<Int, Triple<SeasonDetail, Map<String, String>, Map<String, String>>?>()
+                                targets.entries.groupBy { it.value.first }.forEach { (tmdbSeason, entries) ->
+                                    val detail = loaded.getOrPut(tmdbSeason) {
+                                        fetchSeasonDetail(match.id, tmdbSeason, apiKey, baseUrl)
+                                    } ?: return@forEach
+                                    seasonDetails[tmdbSeason] = detail.first
+                                    entries.forEach { entry ->
+                                        val diskKey = "${entry.key.season}_${entry.key.episode}"
+                                        val tmdbKey = "${entry.value.first}_${entry.value.second}"
+                                        detail.second[tmdbKey]?.takeIf { EpisodeTitlePlaceholder.hasTitle(it) }?.let { sEpTitles[diskKey] = it }
+                                        detail.third[tmdbKey]?.takeIf { it.isNotBlank() }?.let { sEpStills[diskKey] = it }
+                                        // 旧字段（按集号）只在整部剧只有一个季时写，避免多季串标题
+                                        if (diskSeasonCount <= 1) {
+                                            detail.second[tmdbKey]?.takeIf { EpisodeTitlePlaceholder.hasTitle(it) }?.let { epTitles[entry.key.episode] = it }
+                                            detail.third[tmdbKey]?.takeIf { it.isNotBlank() }?.let { epStills[entry.key.episode] = it }
                                         }
-                                        detail.third.forEach { (k, v) ->
-                                            val epNum = k.substringAfter("_").toIntOrNull()
-                                            if (epNum != null && (task.full || task.newEpisodeKeys.contains(k))) epStills[epNum] = v
+                                    }
+                                }
+                            } else if (plan == null) {
+                                // 拿不到 TMDB 季清单（没网/接口失败）：退回旧的按季直抓，保住现有能力
+                                val allSeasons = series.videos.map { seasonOf(it) }.distinct().sorted()
+                                val targetSeasons = if (task.full) {
+                                    if (allSeasons.isEmpty()) listOf(1) else allSeasons
+                                } else {
+                                    task.newEpisodeKeys.mapNotNull { it.substringBefore("_").toIntOrNull() }
+                                        .distinct().sorted().ifEmpty { allSeasons }
+                                }
+                                for (season in targetSeasons) {
+                                    val detail = fetchSeasonDetail(match.id, season, apiKey, baseUrl)
+                                    if (detail != null) {
+                                        seasonDetails[season] = detail.first
+                                        if (task.full) {
+                                            sEpTitles.putAll(detail.second)
+                                            sEpStills.putAll(detail.third)
+                                        } else {
+                                            // 增量：只补新增集，已刮过的集标题一个都不重写
+                                            detail.second.forEach { (k, v) -> if (task.newEpisodeKeys.contains(k)) sEpTitles[k] = v }
+                                            detail.third.forEach { (k, v) -> if (task.newEpisodeKeys.contains(k)) sEpStills[k] = v }
+                                        }
+                                        // 旧字段（按集号）只在"整部剧只有一个季"时才写，避免多季串标题
+                                        if (allSeasons.size <= 1) {
+                                            detail.second.forEach { (k, v) ->
+                                                val epNum = k.substringAfter("_").toIntOrNull()
+                                                if (epNum != null && (task.full || task.newEpisodeKeys.contains(k))) epTitles[epNum] = v
+                                            }
+                                            detail.third.forEach { (k, v) ->
+                                                val epNum = k.substringAfter("_").toIntOrNull()
+                                                if (epNum != null && (task.full || task.newEpisodeKeys.contains(k))) epStills[epNum] = v
+                                            }
                                         }
                                     }
                                 }
@@ -1658,7 +1999,9 @@ class VideoScraperViewModel(
                                 else -> 0
                             },
                             // 记住命中的 TMDB id：后台补标题时直接用它请求季详情，省掉一次搜索
-                            tmdbId = match.id
+                            tmdbId = match.id,
+                            // 手选季号是用户意图，重刮不能把它冲掉，否则新增集又会被打回第 1 季
+                            forcedSeason = oldCached?.forcedSeason ?: 0
                         )
                         newSeries
                     } else {
@@ -1723,20 +2066,65 @@ class VideoScraperViewModel(
         }
     }
 
-    private fun searchTmdbWithFallback(title: String, year: Int?, apiKey: String, baseUrl: String): TmdbSearchResult? {
+    private fun searchTmdbWithFallback(
+        title: String,
+        year: Int?,
+        apiKey: String,
+        baseUrl: String,
+        tvOnly: Boolean = false,
+        expectedType: ExpectedType = ExpectedType.UNKNOWN
+    ): TmdbSearchResult? {
         val languages = listOf("zh-CN", "zh-SG", "en-US")
         for (lang in languages) {
-            val result = searchTmdb(title, year, apiKey, baseUrl, lang)
+            val result = searchTmdb(title, year, apiKey, baseUrl, lang, tvOnly, expectedType)
             if (result != null) return result
         }
         return null
     }
 
-    private fun searchTmdb(title: String, year: Int?, apiKey: String, baseUrl: String, language: String): TmdbSearchResult? {
+    /**
+     * 剧集搜索：盘上有多集的剧先按 tv 端点搜。
+     *
+     * 原因：multi 搜索里同名的剧场版电影常常排在正片前面（"斗破苍穹"先命中"斗破苍穹剧场版：双帝之战"），
+     * 旧逻辑按标题相关度打分，两个都满分，取到第一个电影 → 后面因为 mediaType=movie 跳过所有集标题，
+     * 219 集的剧一集都补不上。tv 端点不会返回电影，从源头上避免这种劫持。
+     */
+    private fun searchTmdbForSeries(
+        title: String,
+        year: Int?,
+        episodeCount: Int,
+        apiKey: String,
+        baseUrl: String,
+        expectedType: ExpectedType = ExpectedType.UNKNOWN
+    ): TmdbSearchResult? {
+        // 电影目录直接走 multi：tv 端点本来就搜不到电影，绕一圈只会把同名的剧抬上来
+        if (expectedType == ExpectedType.MOVIE) {
+            return searchTmdbWithFallback(title, year, apiKey, baseUrl, expectedType = expectedType)
+        }
+        if (episodeCount <= 3) {
+            return searchTmdbWithFallback(title, year, apiKey, baseUrl, expectedType = expectedType)
+        }
+        searchTmdbWithFallback(title, year, apiKey, baseUrl, tvOnly = true, expectedType = expectedType)
+            ?.let { return it }
+        // tv 端点没结果再退回 multi，但不接受电影：宁可这次不匹配，也不把剧绑到电影上
+        return searchTmdbWithFallback(title, year, apiKey, baseUrl, expectedType = expectedType)
+            ?.takeIf { it.mediaType != "movie" }
+    }
+
+    private fun searchTmdb(
+        title: String,
+        year: Int?,
+        apiKey: String,
+        baseUrl: String,
+        language: String,
+        tvOnly: Boolean = false,
+        expectedType: ExpectedType = ExpectedType.UNKNOWN
+    ): TmdbSearchResult? {
         val isProxy = baseUrl.contains("quarkalist") || baseUrl.contains("proxy")
         val url = try {
             val query = URLEncoder.encode(title, "UTF-8")
-            val apiPath = if (isProxy) "/api/3/search/multi" else "/3/search/multi"
+            val endpoint = if (tvOnly) "tv" else "multi"
+            val apiPath = if (isProxy) "/api/3/search/$endpoint" else "/3/search/$endpoint"
             "$baseUrl$apiPath?api_key=$apiKey&query=$query&language=$language"
         } catch (e: Exception) { return null }
 
@@ -1762,18 +2150,32 @@ class VideoScraperViewModel(
                     val json = JSONObject(body)
                     val results = json.optJSONArray("results")
                     if (results != null && results.length() > 0) {
-                        var bestItem: JSONObject? = null
-                        var topScore = -1.0
+                        val candidates = ArrayList<TmdbCandidate>(results.length())
                         for (i in 0 until results.length()) {
                             val item = results.getJSONObject(i)
-                            val officialTitle = item.optString("title").ifBlank { item.optString("name") }
-                            val releaseYear = item.optString("release_date").take(4).toIntOrNull() ?: item.optString("first_air_date").take(4).toIntOrNull()
-                            var score = 0.0
-                            if (officialTitle.contains(title) || title.contains(officialTitle)) score += 5.0
-                            if (year != null && releaseYear == year) score += 5.0
-                            if (score > topScore && score > 0) { topScore = score; bestItem = item }
+                            val candName = item.optString("title").ifBlank { item.optString("name") }
+                            val candYear = item.optString("release_date").take(4).toIntOrNull()
+                                ?: item.optString("first_air_date").take(4).toIntOrNull()
+                            val genres = mutableListOf<Int>()
+                            item.optJSONArray("genre_ids")?.let { arr ->
+                                for (j in 0 until arr.length()) genres.add(arr.optInt(j))
+                            }
+                            candidates.add(
+                                TmdbCandidate(
+                                    id = item.optInt("id"),
+                                    name = candName,
+                                    year = candYear,
+                                    mediaType = item.optString("media_type", "tv"),
+                                    genreIds = genres,
+                                    index = i
+                                )
+                            )
                         }
-                        if (bestItem == null) bestItem = results.getJSONObject(0)
+                        // 一条都不像（例如「手遮天」只搜到「素手遮天」「黑手遮天」）就放弃，
+                        // 不再无条件拿 results[0] 硬凑——错配比没海报更难发现
+                        val best = TmdbMatchScorer.pickBest(title, year, expectedType, candidates)
+                            ?: return null
+                        val bestItem = results.getJSONObject(best.index)
                         
                         val posterPath = bestItem.optString("poster_path")
                         val backdropPath = bestItem.optString("backdrop_path")
@@ -1893,7 +2295,9 @@ class VideoScraperViewModel(
                             if (epNum > 0) {
                                 epNums.add(epNum)
                                 val key = "${season}_${epNum}"
-                                if (epName.isNotBlank()) titles[key] = epName
+                                // 「第 219 集」「Episode 219」是 TMDB 的占位名，不当成标题存，
+                                // 否则官网后来补了真标题也永远覆盖不进来
+                                if (EpisodeTitlePlaceholder.hasTitle(epName)) titles[key] = epName
                                 if (stillPath.isNotBlank() && stillPath != "null") {
                                     stills[key] = if (isProxy) "$baseUrl/img/t/p/w300$stillPath" else "https://image.tmdb.org/t/p/w300$stillPath"
                                 }
@@ -2131,31 +2535,68 @@ class VideoScraperViewModel(
                 val seasonDetails = cachedBefore?.seasonDetails?.toMutableMap() ?: mutableMapOf()
 
                 val allSeasons = updatedSeries.videos.map { seasonOf(it) }.distinct().sorted()
-                val targetSeasons = when {
-                    targetSeason != null -> listOf(targetSeason)
-                    allSeasons.isEmpty() -> listOf(1)
-                    else -> allSeasons
-                }
 
                 // 本季要覆盖的键集合（只覆盖本季，其它季一个都不碰）
                 val seasonKeys = mutableSetOf<String>()
                 val seasonEpNums = mutableSetOf<Int>()
 
-                for (season in targetSeasons) {
-                    val detail = tmdbSemaphore.withPermit {
-                        fetchSeasonDetail(result.id, season, apiKey, baseUrl)
-                    }
-                    if (detail != null) {
-                        seasonDetails[season] = detail.first
-                        detail.second.forEach { (k, v) ->
-                            if (k.substringBefore("_").toIntOrNull() == season) {
-                                seasonTitles[k] = v
-                                seasonKeys.add(k)
-                                k.substringAfter("_").toIntOrNull()?.let { seasonEpNums.add(it) }
-                            }
+                // 手改海报/选结果时也得按「盘上集号 → TMDB 季集号」写：
+                // 盘上季号和 TMDB 季号对不上的剧（斗破盘上全是 S1、真标题在 TMDB S5），
+                // 按盘上季号直抓会把 S1 的标题写进 S5 的集里，一改海报就串标题。
+                val diskEpisodes = updatedSeries.videos.mapNotNull { v ->
+                    val ep = episodeOf(v)
+                    if (ep > 0) DiskEpisode(seasonOf(v), ep) else null
+                }
+                val tvSeasons = tmdbSemaphore.withPermit { fetchTvSeasons(result.id, apiKey, baseUrl) }
+                val plan = if (tvSeasons.isEmpty()) null
+                else SeasonMappingPlanner.plan(
+                    diskEpisodes, tvSeasons, targetSeason ?: cachedBefore?.forcedSeason ?: 0
+                )
+
+                if (plan != null && plan.mapping.isNotEmpty()) {
+                    plan.mapping.entries.groupBy { it.value.first }.forEach { (tmdbSeason, entries) ->
+                        val detail = tmdbSemaphore.withPermit {
+                            fetchSeasonDetail(result.id, tmdbSeason, apiKey, baseUrl)
+                        } ?: return@forEach
+                        seasonDetails[tmdbSeason] = detail.first
+                        entries.forEach { entry ->
+                            val diskKey = "${entry.key.season}_${entry.key.episode}"
+                            val tmdbKey = "${entry.value.first}_${entry.value.second}"
+                            detail.second[tmdbKey]
+                                ?.takeIf { EpisodeTitlePlaceholder.hasTitle(it) }
+                                ?.let {
+                                    seasonTitles[diskKey] = it
+                                    seasonKeys.add(diskKey)
+                                    seasonEpNums.add(entry.key.episode)
+                                }
+                            detail.third[tmdbKey]
+                                ?.takeIf { it.isNotBlank() }
+                                ?.let { seasonEpisodeStills[diskKey] = it }
                         }
-                        detail.third.forEach { (k, v) ->
-                            if (k.substringBefore("_").toIntOrNull() == season) seasonEpisodeStills[k] = v
+                    }
+                } else {
+                    // 兜底：拿不到 TMDB 季清单时保持原「按盘上季号直抓直写」
+                    val targetSeasons = when {
+                        targetSeason != null -> listOf(targetSeason)
+                        allSeasons.isEmpty() -> listOf(1)
+                        else -> allSeasons
+                    }
+                    for (season in targetSeasons) {
+                        val detail = tmdbSemaphore.withPermit {
+                            fetchSeasonDetail(result.id, season, apiKey, baseUrl)
+                        }
+                        if (detail != null) {
+                            seasonDetails[season] = detail.first
+                            detail.second.forEach { (k, v) ->
+                                if (k.substringBefore("_").toIntOrNull() == season) {
+                                    seasonTitles[k] = v
+                                    seasonKeys.add(k)
+                                    k.substringAfter("_").toIntOrNull()?.let { seasonEpNums.add(it) }
+                                }
+                            }
+                            detail.third.forEach { (k, v) ->
+                                if (k.substringBefore("_").toIntOrNull() == season) seasonEpisodeStills[k] = v
+                            }
                         }
                     }
                 }
@@ -2189,7 +2630,7 @@ class VideoScraperViewModel(
                     }
                 }
 
-                saveManualScrapeComplete(finalSeries, targetSeason)
+                saveManualScrapeComplete(finalSeries, targetSeason, result.id)
             }
         } else {
             saveManualScrapeBasic(updatedSeries, targetSeason)
@@ -2199,7 +2640,8 @@ class VideoScraperViewModel(
     /** 手动刮削落盘：保留旧的全表数据，写入手改季号双键（fid + 文件名），供后续扫描时套用 */
     private fun buildManualCacheItem(
         series: MediaSeries,
-        targetSeason: Int?
+        targetSeason: Int?,
+        resultTmdbId: Int? = null
     ): ScrapeCacheItem {
         val old = scrapedCache[series.id]
         val byFid = (old?.seasonOverrideByFid ?: emptyMap()).toMutableMap()
@@ -2231,10 +2673,13 @@ class VideoScraperViewModel(
             seasonOverrideByFid = byFid,
             seasonOverrideByName = byName,
             // 手动改海报/季号不等于重新刮过：保留刮削时间和 TMDB id，
-            // 否则每次手改都会被当成"从没刮过"，后台补标题又要重搜一遍
+            // 否则每次手改都会被当成"从没刮过"，后台补标题又要重搜一遍（还可能搜到同名的剧场版电影）
             scrapedAt = old?.scrapedAt ?: 0L,
             gapAttempts = old?.gapAttempts ?: 0,
-            tmdbId = old?.tmdbId ?: 0
+            tmdbId = resultTmdbId?.takeIf { it > 0 } ?: old?.tmdbId ?: 0,
+            // 手选季号同时记成剧级季号：网盘后来新增的集没有逐条记录，
+            // 靠这个兜底才不会又被打回第 1 季、导致新集标题取不到
+            forcedSeason = targetSeason ?: old?.forcedSeason ?: 0
         )
     }
 
@@ -2243,8 +2688,12 @@ class VideoScraperViewModel(
         saveScrapedCache()
     }
 
-    private fun saveManualScrapeComplete(series: MediaSeries, targetSeason: Int? = null) {
-        scrapedCache[series.id] = buildManualCacheItem(series, targetSeason)
+    private fun saveManualScrapeComplete(
+        series: MediaSeries,
+        targetSeason: Int? = null,
+        resultTmdbId: Int? = null
+    ) {
+        scrapedCache[series.id] = buildManualCacheItem(series, targetSeason, resultTmdbId)
         saveScrapedCache()
     }
 
