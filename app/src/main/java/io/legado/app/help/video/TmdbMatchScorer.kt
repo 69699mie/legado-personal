@@ -141,4 +141,19 @@ object TmdbMatchScorer {
         }
         return best
     }
+
+    /**
+     * 集数落差门（只在"名字不是完全一样"的模糊命中上使用）。
+     *
+     * 真实案例：盘上 `动漫/遮天` 有 191 集，TMDB 里另有一条别人建的空壳「遮天 年番」只有 2 集，
+     * 因为「年番」算修饰词，模糊相似度 0.7 也能命中；只看标题就会把整部剧绑到空壳上，
+     * 结果一集标题都补不出来。同名的正片有 208 集，差距一眼就能看出来。
+     *
+     * 判据取保守侧：只有 TMDB 集数少得离谱（不到本地 1/3，且本身不到 20 集）才算错配。
+     * 本地不足 10 集、或 TMDB 没给集数（0）时一律不判，避免误伤刚开播/新收录的剧。
+     */
+    fun isEpisodeCountImplausible(localEpisodes: Int, tmdbEpisodes: Int): Boolean {
+        if (localEpisodes < 10 || tmdbEpisodes <= 0) return false
+        return tmdbEpisodes < 20 && tmdbEpisodes * 3 < localEpisodes
+    }
 }

@@ -1368,6 +1368,9 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
     var dragStartPosition by remember { mutableLongStateOf(0L) }
     var seekDeltaMillis by remember { mutableLongStateOf(0L) }
     var seekMessage by remember { mutableStateOf<String?>(null) }
+    // 淡出期间要显示的文案快照：seekMessage 一置 null，若直接读它，文字会当场变空串，
+    // 只剩内边距撑出的一个小黑块在淡出（实测就是"闪一下小方块"）。存一份，和顶部提示同一套做法。
+    var lastSeekMessage by remember { mutableStateOf<String?>(null) }
     // 双击快进/快退的提示文案累加：实际每次仍跳 10 秒，连续点只让"已快进 N 秒"的数字往上走
     var seekMsgAccumSec by remember { mutableLongStateOf(0L) }
     var seekMsgDir by remember { mutableIntStateOf(0) }
@@ -2217,7 +2220,7 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
         if (showControls && isPlaying && !isLocked && gestureType.isEmpty() && !showSettingsPanel && !showEpisodeDrawer && !isInPip.value && !isDraggingSeekBar) { delay(3000); showControls = false }
     }
     LaunchedEffect(isLocked, showUnlockIcon) { if (isLocked && showUnlockIcon) { delay(3000); showUnlockIcon = false } }
-    LaunchedEffect(seekMessage) { if (seekMessage != null) { delay(1500); seekMessage = null } }
+    LaunchedEffect(seekMessage) { if (seekMessage != null) { lastSeekMessage = seekMessage; delay(1500); seekMessage = null } }
 
     BackHandler {
         // 锁屏状态下，返回键 / 全面屏返回手势只解锁，不退出播放
@@ -2292,6 +2295,10 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
         .pointerInput(isLocked, isInPip.value, showControls) {
         if (isLocked || isInPip.value) { if (isLocked && !isInPip.value) detectTapGestures(onTap = { showUnlockIcon = true }); return@pointerInput }
         var gestureMode = ""; var startX = 0f; var startY = 0f; var startPos = 0L; var startBrightness = 0f; var startVolume = 0
+        // 亮度/音量手势里绝不写 showControls：这个 pointerInput 的 key 里有 showControls，
+        // 手势进行中改它会把整个手势探测器销毁重建，正在进行的拖动被 cancel，
+        // onDragEnd/onDragCancel 都不会回调 —— 结果是 HUD 卡住不退、音量/亮度只能滑一小格。
+        // 控制条改成按 gestureType 立即隐藏（见控制条那层），松手时再在回调里真正收起。
         detectDragGestures(
             onDragStart = { offset -> gestureMode = ""; startX = offset.x; startY = offset.y; startPos = exoPlayer.currentPosition; seekWasPlaying = exoPlayer.isPlaying; startBrightness = activity?.window?.attributes?.screenBrightness?.let { if (it < 0) 0.5f else it } ?: 0.5f; startVolume = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) },
             onDrag = { change, _ ->
@@ -2305,14 +2312,12 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
                                 gestureMode = "brightness"; gestureType = "brightness";
                                 gestureValue = startBrightness
                                 brightnessDisplayValue = startBrightness
-                                showControls = false // 🌟 修复：左侧滑动亮度时，强制隐藏主控制面板，避免重叠
                                 change.consume()
                             } else if (startX > size.width * 2f / 3f) {
                                 gestureMode = "volume"; gestureType = "volume";
                                 val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
                                 gestureValue = startVolume.toFloat() / maxVol
                                 volumeDisplayValue = gestureValue
-                                showControls = false // 🌟 修复：右侧滑动音量时，强制隐藏主控制面板，避免重叠
                                 change.consume()
                             } else {
                                 gestureMode = "none"; change.consume()
@@ -2368,9 +2373,15 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
                         }
                     } else currentPosition = dragStartPosition
                 };
+                // 亮度/音量手势结束后才真正收起控制条：此时手势已经结束，改 showControls 不会再打断它
+                if (gestureMode == "brightness" || gestureMode == "volume") showControls = false
                 gestureMode = ""; gestureType = ""; isDraggingSeekBar = false
             },
-            onDragCancel = { if (gestureMode == "seek") currentPosition = dragStartPosition; gestureMode = ""; gestureType = ""; isDraggingSeekBar = false }
+            onDragCancel = {
+                if (gestureMode == "seek") currentPosition = dragStartPosition
+                if (gestureMode == "brightness" || gestureMode == "volume") showControls = false
+                gestureMode = ""; gestureType = ""; isDraggingSeekBar = false
+            }
         )
     }.pointerInput(isLocked, showControls, showSettingsPanel, showEpisodeDrawer, isInPip.value) {
         // 控制条显示时不要抢点击：底部倍速/暂停/选集都在这个全屏手势层下面，
@@ -2654,7 +2665,9 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
             }
         }
 
-        AnimatedVisibility(visible = showControls, enter = fadeIn(), exit = fadeOut(), modifier = Modifier.fillMaxSize()) {
+        // 调节亮度/音量时（gestureType 非空）控制条立即淡出，避免和贴边进度条重叠；
+        // 但此时不写 showControls，怕打断手势 —— 真正收起到 onDragEnd/onDragCancel 里做。
+        AnimatedVisibility(visible = showControls && gestureType.isEmpty(), enter = fadeIn(), exit = fadeOut(tween(150)), modifier = Modifier.fillMaxSize()) {
             Box(modifier = Modifier.fillMaxSize()) {
                 Column(modifier = Modifier.align(Alignment.CenterStart).padding(start = 16.dp), verticalArrangement = Arrangement.spacedBy(30.dp)) {
                     Surface(color = Color.White.copy(alpha = 0.1f), shape = CircleShape, border = BorderStroke(1.dp, Color.White.copy(alpha = 0.2f))) {
@@ -2798,7 +2811,7 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
             }
         }
 
-        AnimatedVisibility(visible = seekMessage != null, enter = fadeIn(), exit = fadeOut(), modifier = Modifier.align(Alignment.TopCenter).padding(top = if (isLandscape) 40.dp else 60.dp)) { Box(modifier = Modifier.background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(8.dp)).padding(horizontal = 16.dp, vertical = 8.dp)) { AppText(text = seekMessage ?: "", color = Color.White, fontSize = 16.sp) } }
+        AnimatedVisibility(visible = seekMessage != null, enter = fadeIn(animationSpec = tween(150)), exit = fadeOut(animationSpec = tween(200)), modifier = Modifier.align(Alignment.TopCenter).padding(top = if (isLandscape) 40.dp else 60.dp)) { Box(modifier = Modifier.background(Color.Black.copy(alpha = 0.6f), RoundedCornerShape(8.dp)).padding(horizontal = 16.dp, vertical = 8.dp)) { AppText(text = lastSeekMessage ?: "", color = Color.White, fontSize = 16.sp) } }
 
         if (showEpisodeDrawer) {
             Box(modifier = Modifier.fillMaxSize().clickable(indication = null, interactionSource = remember { MutableInteractionSource() }) { showEpisodeDrawer = false })

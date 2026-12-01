@@ -1,6 +1,7 @@
 package io.legado.app.help.video
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -156,5 +157,24 @@ class TmdbMatchScorerTest {
         assertEquals(ExpectedType.MOVIE, TmdbMatchScorer.expectedTypeOf("电影"))
         assertEquals(ExpectedType.UNKNOWN, TmdbMatchScorer.expectedTypeOf("未分类"))
         assertEquals(ExpectedType.UNKNOWN, TmdbMatchScorer.expectedTypeOf(null))
+    }
+
+    /** 集数落差门：盘上遮天 191 集，TMDB 空壳「遮天 年番」只有 2 集，必须判为错配 */
+    @Test
+    fun implausibleEpisodeCountIsRejected() {
+        assertTrue(TmdbMatchScorer.isEpisodeCountImplausible(191, 2))
+        assertTrue(TmdbMatchScorer.isEpisodeCountImplausible(208, 12))
+        assertTrue(TmdbMatchScorer.isEpisodeCountImplausible(120, 19))
+    }
+
+    /** 正常的短剧 / 正常数量差不判，避免误伤 */
+    @Test
+    fun plausibleEpisodeCountPasses() {
+        assertFalse(TmdbMatchScorer.isEpisodeCountImplausible(26, 20))
+        assertFalse(TmdbMatchScorer.isEpisodeCountImplausible(191, 208))
+        assertFalse(TmdbMatchScorer.isEpisodeCountImplausible(24, 24))
+        assertFalse(TmdbMatchScorer.isEpisodeCountImplausible(6, 2))
+        // TMDB 没给集数（0）或被隐藏，不判
+        assertFalse(TmdbMatchScorer.isEpisodeCountImplausible(191, 0))
     }
 }

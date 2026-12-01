@@ -630,18 +630,32 @@ class VideoScraperViewModel(
         val multiSeason = seasons.size > 1
 
         var tvId = item.tmdbId
-        val query = VideoSeasonTitle.queryOf(item.groupName ?: item.title)
         val expectedType = TmdbMatchScorer.expectedTypeOf(item.category)
-        if (tvId <= 0) {
-            val match = searchTmdbForSeries(query, null, videos.size, apiKey, baseUrl, expectedType)
-            if (match == null) {
+        val queries = queryCandidates(item.title, item.groupName, videos)
+        val query = queries.first()
+        // 缓存的 tmdbId 可能是早年匹配错留下的（库里一旦有 id 就不再重搜，没人会纠正它）。
+        // 体检判据：库里的剧名和本次搜索词「完全不像」时按名字重搜一遍。
+        // 两个刻意的保守点：
+        //   1) 0 分门槛——「斗破苍穹年番」vs「斗破苍穹」这类 0.7 分的不动，避免把正确匹配改成重搜；
+        //   2) 重搜不到就沿用旧 id——绝不因为"名字对不上"就罢工，那才是把能用的功能改坏。
+        // 电影不查：电影标题常被 TMDB 原名（英/日文）覆盖，和中文搜索词天然 0 分。
+        val identitySuspect = tvId > 0 &&
+            expectedType != ExpectedType.MOVIE &&
+            TmdbMatchScorer.similarity(query, item.title) <= 0.0
+        if (tvId <= 0 || identitySuspect) {
+            val match = queries.firstNotNullOfOrNull { q ->
+                searchTmdbForSeries(q, null, videos.size, apiKey, baseUrl, expectedType)
+            }
+            if (match != null) {
+                tvId = match.id
+            } else if (tvId <= 0) {
                 bumpTitleAttempt(id, gained = false)
                 return
             }
-            tvId = match.id
         }
 
-        val newTitles = HashMap(item.seasonEpisodeTitles)
+        // 清掉"错季占位"孤儿键（同集号在别的季已有真标题），避免哪天季号被重识别后露出来
+        val newTitles = HashMap(EpisodeTitlePlaceholder.dropStalePlaceholderKeys(item.seasonEpisodeTitles))
         val newStills = HashMap(item.seasonEpisodeStills)
         val newEpTitles = HashMap(item.episodeTitles)
         val newEpStills = HashMap(item.episodeStills)
@@ -1898,14 +1912,18 @@ class VideoScraperViewModel(
                     val series = task.series
                     // 分组名有值就直接用（天然不带后缀）；万一没识别出来，标题里会带
                     // 「第1季 / S1(2016) 4K」这类尾巴，拿去搜 TMDB 必然搜不到，统一剥成核心剧名再搜。
-                    val searchTitle = VideoSeasonTitle.queryOf(
-                        series.groupName ?: series.originalParsedTitle
+                    // 剥完只剩「TV版 / 合集 / 电影」这种通用词时，再补一条"上一层目录名"兜底。
+                    val queries = queryCandidates(
+                        series.originalParsedTitle, series.groupName, series.videos
                     )
+                    val searchTitle = queries.first()
 
-                    val match = searchTmdbForSeries(
-                        searchTitle, series.year, series.videos.size, apiKey, baseUrl,
-                        TmdbMatchScorer.expectedTypeOf(series.category)
-                    )
+                    val match = queries.firstNotNullOfOrNull { query ->
+                        searchTmdbForSeries(
+                            query, series.year, series.videos.size, apiKey, baseUrl,
+                            TmdbMatchScorer.expectedTypeOf(series.category)
+                        )
+                    }
                     if (match != null) {
                         // 标题 = TMDB 原名 + 目录的季后缀（" 第一季"）；后缀没了就只用原名
                         var finalTitle = VideoSeasonTitle.withSeasonSuffix(
@@ -2013,6 +2031,12 @@ class VideoScraperViewModel(
                                 }
                             }
                         }
+
+                        // 写盘前清掉"错季占位"孤儿键（同集号在别的季已有真标题），
+                        // 否则季号哪天被重识别，界面就会当场显示成「第 219 集」
+                        val cleanedSEpTitles = EpisodeTitlePlaceholder.dropStalePlaceholderKeys(sEpTitles)
+                        sEpTitles.clear()
+                        sEpTitles.putAll(cleanedSEpTitles)
 
                         val isEdited = oldCached?.isManuallyEdited ?: false
 
@@ -2174,10 +2198,64 @@ class VideoScraperViewModel(
             return searchTmdbWithFallback(title, year, apiKey, baseUrl, expectedType = expectedType)
         }
         searchTmdbWithFallback(title, year, apiKey, baseUrl, tvOnly = true, expectedType = expectedType)
-            ?.let { return it }
+            ?.let { if (passesEpisodeGate(it, title, episodeCount, apiKey, baseUrl)) return it }
         // tv 端点没结果再退回 multi，但不接受电影：宁可这次不匹配，也不把剧绑到电影上
         return searchTmdbWithFallback(title, year, apiKey, baseUrl, expectedType = expectedType)
             ?.takeIf { it.mediaType != "movie" }
+            ?.takeIf { passesEpisodeGate(it, title, episodeCount, apiKey, baseUrl) }
+    }
+
+    /**
+     * 依次尝试的搜索词。
+     *
+     * 第一条永远是"原名剥掉季标记/画质/发布组尾巴"的结果（和以前完全一样）；
+     * 只有剥完是「TV版 / 合集 / 电影」这种没辨识度的通用词时，才补一条"上一层目录名"
+     * （/动漫/罗小黑战记/TV版.AAC-ColorTV → 罗小黑战记）作为兜底，且只在前一条搜不到时才会用到，
+     * 所以不会把本来能搜到的剧改坏。
+     */
+    private fun queryCandidates(
+        originalTitle: String,
+        groupName: String?,
+        videos: List<QuarkFile>
+    ): List<String> {
+        val base = VideoSeasonTitle.queryOf(groupName ?: originalTitle)
+        val out = ArrayList<String>(2)
+        if (base.isNotBlank()) out.add(base)
+        if (VideoSeasonTitle.isGenericQuery(base)) {
+            val parent = videos.firstNotNullOfOrNull { video ->
+                video.folderPath.dropLast(1).lastOrNull()
+            }
+            if (parent != null && !VideoSeasonTitle.isGenericQuery(parent)) {
+                val parentQuery = VideoSeasonTitle.queryOf(parent)
+                if (parentQuery.isNotBlank() && out.none { it.equals(parentQuery, ignoreCase = true) }) {
+                    out.add(parentQuery)
+                }
+            }
+        }
+        return out.ifEmpty { listOf(originalTitle) }
+    }
+
+    /**
+     * 模糊命中（名字不是完全一样）时再核一次集数量级。
+     *
+     * 真实坑：盘上 `动漫/遮天` 191 集，TMDB 另有一条别人建的空壳「遮天 年番」只有 2 集，
+     * 「年番」算修饰词，标题相似度 0.7 照样命中，一旦绑上去整部剧一集标题都补不出来。
+     * 精确同名（相似度 1.0）不查，省一次请求，也不会给正常剧添堵。
+     */
+    private fun passesEpisodeGate(
+        match: TmdbSearchResult,
+        query: String,
+        localEpisodes: Int,
+        apiKey: String,
+        baseUrl: String
+    ): Boolean {
+        if (match.mediaType == "movie") return true
+        if (localEpisodes < 10) return true
+        if (TmdbMatchScorer.similarity(query, match.title) >= 1.0) return true
+        val seasons = fetchTvSeasons(match.id, apiKey, baseUrl)
+        if (seasons.isEmpty()) return true // 季清单拉不到就不判，避免误伤
+        val tmdbEpisodes = seasons.filter { it.seasonNumber > 0 }.sumOf { it.episodeCount }
+        return !TmdbMatchScorer.isEpisodeCountImplausible(localEpisodes, tmdbEpisodes)
     }
 
     private fun searchTmdb(
