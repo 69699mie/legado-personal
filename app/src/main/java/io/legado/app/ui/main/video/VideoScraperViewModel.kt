@@ -32,6 +32,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -134,6 +136,12 @@ data class ScrapeCacheItem(
     val seasonOverrideByName: Map<String, Int> = emptyMap(),
     /** 上次真正请求 TMDB 刮削的时间；0 表示旧缓存，没记录过 */
     val scrapedAt: Long = 0L,
+    /**
+     * 上次「补集标题」请求的时间；0 表示从没补过（旧缓存升级上来都是 0，会立即补一轮）。
+     * 必须与 scrapedAt 分开：新集上线那次扫描会刷新 scrapedAt，
+     * 若拿它当补标题的节流基准，就会把补标题整体推后 8–64 小时。
+     */
+    val titleAttemptAt: Long = 0L,
     /** "盘上有这一集但 TMDB 没标题"的重试次数，补上后清零，防止对永远没标题的集反复请求 */
     val gapAttempts: Int = 0,
     /** 上次命中/确认的 TMDB id；0 表示没记录（补标题时先搜一次再回填，之后不再重复搜） */
@@ -163,7 +171,7 @@ class VideoScraperViewModel(
     companion object {
         /** 缺口重试间隔：盘上已有这一集、TMDB 当时还没标题，12 小时后再试一次 */
         private const val GAP_RETRY_INTERVAL_MS = 12L * 60 * 60 * 1000
-        /** 缺口最多重试 6 次（约 3 天），之后不再请求，避免对永远不会有标题的集反复刮 */
+        /** 缺口重试到这一次数后转低频（24h 一次），不再永久放弃：新集标题 TMDB 常要过几天才补 */
         private const val GAP_MAX_ATTEMPTS = 6
 
         /**
@@ -185,6 +193,16 @@ class VideoScraperViewModel(
         private const val TITLE_REFRESH_BUDGET_MS = 120_000L
         /** 落库互斥：扫描的整表重写和补标题的单条写入不能同时进行 */
         private val cacheWriteMutex = Mutex()
+
+        /**
+         * 补标题是跑在「某一个」ViewModel 实例里的，而界面可能绑在「另一个」实例上
+         * （多个宿主各持一份，实测启动时确实建了两个、各加载一遍缓存）。
+         * 补到的标题必须广播给所有实例，否则就是「库里明明有了、界面还是空的，重启才正常」。
+         */
+        private val titleUpdates = MutableSharedFlow<Pair<String, ScrapeCacheItem>>(
+            extraBufferCapacity = 32,
+            onBufferOverflow = BufferOverflow.DROP_OLDEST
+        )
     }
 
     private val client = OkHttpClient.Builder()
@@ -213,6 +231,12 @@ class VideoScraperViewModel(
     private var isHandlingPendingRequest = false
 
     init {
+        // 别的实例补到标题后，把自己这边的 seriesList 也换掉（跨实例同步，见 titleUpdates 注释）
+        viewModelScope.launch {
+            titleUpdates.collect { (id, item) ->
+                publishSeriesTitleUpdate(id, item)
+            }
+        }
         val savedLibs = videoSettingsRepository.libraryFids.split(",").filter { it.isNotBlank() }
         val fids = mutableSetOf<String>()
         savedLibs.forEach { item ->
@@ -563,7 +587,8 @@ class VideoScraperViewModel(
                         val videos = applySeasonOverrides(item.cachedVideos, item)
                         EpisodeTitleRefreshPolicy.shouldRefresh(
                             hasGap = hasTitleGap(videos, item.seasonEpisodeTitles, item.episodeTitles),
-                            lastAttemptAt = item.scrapedAt,
+                            // 用「上次补标题时间」而不是 scrapedAt：扫描刷新 scrapedAt 不该推后补标题
+                            lastAttemptAt = item.titleAttemptAt,
                             noProgressCount = item.gapAttempts,
                             now = now,
                             force = force
@@ -572,7 +597,10 @@ class VideoScraperViewModel(
                     .sortedWith(
                         compareBy(
                             { (id, _) -> if (titleRefreshPriority.contains(id)) 0 else 1 },
-                            { (_, item) -> item.scrapedAt }
+                            // 从没补过的（旧缓存升级上来 titleAttemptAt 都是 0）排最前：
+                            // 单轮只有 2 分钟预算，不这样排，装完后第一次打开可能轮不到它们
+                            { (_, item) -> if (item.titleAttemptAt <= 0L) 0 else 1 },
+                            { (_, item) -> item.titleAttemptAt.takeIf { it > 0L } ?: item.scrapedAt }
                         )
                     )
 
@@ -733,20 +761,26 @@ class VideoScraperViewModel(
             episodeTitles = newEpTitles,
             episodeStills = newEpStills,
             tmdbId = tvId,
-            scrapedAt = System.currentTimeMillis(),
+            // 只更新「补标题时间」，不动 scrapedAt：这次没重新扫盘，改了会让扫描的缺口重刮判断错乱
+            titleAttemptAt = System.currentTimeMillis(),
             gapAttempts = EpisodeTitleRefreshPolicy.nextNoProgressCount(gained, item.gapAttempts)
                 .coerceAtMost(8)
         )
         scrapedCache[id] = updated
         runCatching { cacheWriteMutex.withLock { videoScrapedDao.upsert(updated.toEntity(id)) } }
-        if (gained) publishSeriesTitleUpdate(id, updated)
+        if (gained) {
+            publishSeriesTitleUpdate(id, updated)
+            // 通知进程内其它 ViewModel 实例：界面可能绑在另一个实例上
+            titleUpdates.tryEmit(id to updated)
+        }
     }
 
     /** 搜不到 TMDB / 请求失败也要落一次时间，否则会被当成"从没试过"每轮都重试 */
     private suspend fun bumpTitleAttempt(id: String, gained: Boolean) {
         val item = scrapedCache[id] ?: return
         val updated = item.copy(
-            scrapedAt = System.currentTimeMillis(),
+            // 只更新时间，不动 scrapedAt（原因同上）
+            titleAttemptAt = System.currentTimeMillis(),
             gapAttempts = EpisodeTitleRefreshPolicy.nextNoProgressCount(gained, item.gapAttempts)
                 .coerceAtMost(8)
         )
@@ -770,6 +804,23 @@ class VideoScraperViewModel(
             else list.find { it.id == cur.id || it.title == cur.title } ?: cur
             _uiState.update { it.copy(seriesList = list, currentSeries = newCur) }
         }
+    }
+
+    /**
+     * 把 scrapedCache 里最新的集标题/剧照对齐到 UI 用的 series 上。
+     *
+     * seriesList 有多处「整体重建」的写入点（启动加载、扫描收尾……），每一处都是基于
+     * 当时读到的快照。后台补标题是并发的，谁先把「旧快照」写进 UI，刚补上的标题就被冲掉了，
+     * 表现成「库里明明有标题，界面还是空的，重启一次才正常」。缓存是唯一权威，重建时按它对齐。
+     */
+    private fun alignTitlesFromCache(series: MediaSeries): MediaSeries {
+        val fresh = scrapedCache[series.id] ?: return series
+        return series.copy(
+            seasonEpisodeTitles = fresh.seasonEpisodeTitles,
+            seasonEpisodeStills = fresh.seasonEpisodeStills,
+            episodeTitles = fresh.episodeTitles,
+            episodeStills = fresh.episodeStills
+        )
     }
 
     // ================= 身份 / 集指纹 / 手改保护 / 删除清理（V3.6）=================
@@ -866,10 +917,18 @@ class VideoScraperViewModel(
         val overlap = (oldKeys intersect newKeys).size.toDouble() / maxOf(oldKeys.size, newKeys.size)
         if (overlap < 0.5) return ScrapeDecision(2, added, removed)
 
-        // 盘上已有、但 TMDB 当时没有标题的集：隔一段时间再整部重刮一次（TMDB 后来补标题就能拉回来）
+        // 盘上已有、但 TMDB 当时没有标题的集：隔一段时间再整部重刮一次（TMDB 后来补标题就能拉回来）。
+        // 时间基准必须是「上次补标题时间」：拿 scrapedAt 会在新集上线那次扫描被刷新，
+        // 把重试整体推后 8–64 小时，最后一两集就一直空着（曾经踩过）。
+        // 次数到顶后不再永久关闭，改按 24 小时一次的低频间隔继续跟进。
+        val lastTitleAttempt = cached.titleAttemptAt.takeIf { it > 0L } ?: cached.scrapedAt
+        val gapInterval = if (cached.gapAttempts >= GAP_MAX_ATTEMPTS) {
+            EpisodeTitleRefreshPolicy.LOW_FREQ_INTERVAL_MS
+        } else {
+            GAP_RETRY_INTERVAL_MS
+        }
         val gapRetryDue = hasTitleGap(cached, videos) &&
-            System.currentTimeMillis() - cached.scrapedAt >= GAP_RETRY_INTERVAL_MS &&
-            cached.gapAttempts < GAP_MAX_ATTEMPTS
+            System.currentTimeMillis() - lastTitleAttempt >= gapInterval
         if (gapRetryDue && added.isEmpty() && removed.isEmpty()) {
             return ScrapeDecision(2, gapRetry = true)
         }
@@ -1107,6 +1166,7 @@ class VideoScraperViewModel(
         var seasonByFid = mapOf<String, Int>()
         var seasonByName = mapOf<String, Int>()
         var scrapedAt = 0L
+        var titleAttemptAt = 0L
         var gapAttempts = 0
         var tmdbId = 0
         var forcedSeason = 0
@@ -1115,6 +1175,7 @@ class VideoScraperViewModel(
                 val json = JSONObject(extraData)
                 seriesPath = json.optString("seriesPath", "")
                 scrapedAt = json.optLong("scrapedAt", 0L)
+                titleAttemptAt = json.optLong("titleAttemptAt", 0L)
                 gapAttempts = json.optInt("gapAttempts", 0)
                 tmdbId = json.optInt("tmdbId", 0)
                 forcedSeason = json.optInt("forcedSeason", 0)
@@ -1151,6 +1212,7 @@ class VideoScraperViewModel(
             seasonOverrideByFid = seasonByFid,
             seasonOverrideByName = seasonByName,
             scrapedAt = scrapedAt,
+            titleAttemptAt = titleAttemptAt,
             gapAttempts = gapAttempts,
             tmdbId = tmdbId,
             forcedSeason = forcedSeason
@@ -1216,6 +1278,7 @@ class VideoScraperViewModel(
             seasonOverrideByName.forEach { (k, v) -> byNameObj.put(k, v) }
             extraObj.put("seasonOverrideByName", byNameObj)
             extraObj.put("scrapedAt", scrapedAt)
+            if (titleAttemptAt > 0L) extraObj.put("titleAttemptAt", titleAttemptAt)
             extraObj.put("gapAttempts", gapAttempts)
             extraObj.put("tmdbId", tmdbId)
             if (forcedSeason > 0) extraObj.put("forcedSeason", forcedSeason)
@@ -1589,6 +1652,7 @@ class VideoScraperViewModel(
 
                     resultSeries
                 }.sortedWith(compareBy(pinyinCollator) { it.title })
+                    .map { alignTitlesFromCache(it) }
 
                 _uiState.update {
                     it.copy(
@@ -1990,6 +2054,8 @@ class VideoScraperViewModel(
                             seasonOverrideByFid = oldCached?.seasonOverrideByFid ?: emptyMap(),
                             seasonOverrideByName = oldCached?.seasonOverrideByName ?: emptyMap(),
                             scrapedAt = System.currentTimeMillis(),
+                            // 整部重刮本身就是一次补标题尝试，两个时间一起记：补标题的节流只看 titleAttemptAt
+                            titleAttemptAt = System.currentTimeMillis(),
                             // 补缺口重试：这轮还缺就 +1（搜不到 TMDB 也算一次，防止无限重试）；
                             // 新增集/换片源引起的整部重刮则重新计数
                             gapAttempts = when {
@@ -2022,6 +2088,7 @@ class VideoScraperViewModel(
                             if (task.gapRetry) {
                                 scrapedCache[series.id] = c.copy(
                                     scrapedAt = System.currentTimeMillis(),
+                                    titleAttemptAt = System.currentTimeMillis(),
                                     gapAttempts = c.gapAttempts + 1
                                 )
                             }
@@ -2041,8 +2108,10 @@ class VideoScraperViewModel(
             saveScrapedCache()
 
             withContext(Dispatchers.Main) {
+                // 收尾时 seriesList 可能是扫描开始那一刻的旧快照，直接覆盖会把刚补上的标题冲掉，
+                // 统一走 alignTitlesFromCache 以缓存为准（被覆盖过一次，踩得很清楚）
                 val currentList = _uiState.value.seriesList.map { old ->
-                    scrapedList.find { it.id == old.id } ?: old
+                    alignTitlesFromCache(scrapedList.find { it.id == old.id } ?: old)
                 }.sortedWith(compareBy(pinyinCollator) { it.title })
                 
                 val oldCurrent = _uiState.value.currentSeries
@@ -2675,6 +2744,8 @@ class VideoScraperViewModel(
             // 手动改海报/季号不等于重新刮过：保留刮削时间和 TMDB id，
             // 否则每次手改都会被当成"从没刮过"，后台补标题又要重搜一遍（还可能搜到同名的剧场版电影）
             scrapedAt = old?.scrapedAt ?: 0L,
+            // 同理保留「上次补标题时间」：手改海报不该让补标题的重试窗口重新计时
+            titleAttemptAt = old?.titleAttemptAt ?: 0L,
             gapAttempts = old?.gapAttempts ?: 0,
             tmdbId = resultTmdbId?.takeIf { it > 0 } ?: old?.tmdbId ?: 0,
             // 手选季号同时记成剧级季号：网盘后来新增的集没有逐条记录，

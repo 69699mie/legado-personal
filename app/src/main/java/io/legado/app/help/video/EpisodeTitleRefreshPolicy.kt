@@ -8,18 +8,25 @@ package io.legado.app.help.video
  * 刷得比这更勤纯属浪费流量和第三方代理的额度。
  *
  * 连续"查了还是没标题"时按指数退避（8h → 16h → 32h → 64h 封顶），
- * 但不会永久放弃：官网后来补了标题，最迟 64 小时后的那一轮就能跟上。
+ * 到顶后不再永久放弃，而是转成 24 小时一次的低频重试：新集标题 TMDB 常常要过几天才补上，
+ * 永久放弃会让最后几集一直空着。
+ *
+ * 注意：这里的 lastAttemptAt 必须是「上次补标题的时间」，不能复用「上次刮削的时间」。
+ * 两者混用会让新集上线那次扫描把补标题窗口整体推后 8–64 小时（曾经踩过）。
  */
 object EpisodeTitleRefreshPolicy {
 
     const val BASE_INTERVAL_MS = 8L * 60 * 60 * 1000
     const val MAX_BACKOFF_SHIFT = 3
 
-    /** 连续无进展时的重试间隔：8h、16h、32h、64h（封顶） */
-    fun retryIntervalMs(noProgressCount: Int): Long {
-        val shift = noProgressCount.coerceIn(0, MAX_BACKOFF_SHIFT)
-        return BASE_INTERVAL_MS shl shift
-    }
+    /** 退避到顶之后转低频重试：24 小时一次，不再永久放弃 */
+    const val LOW_FREQ_AFTER = 6
+    const val LOW_FREQ_INTERVAL_MS = 24L * 60 * 60 * 1000
+
+    /** 连续无进展时的重试间隔：8h、16h、32h、64h，之后固定 24h 低频 */
+    fun retryIntervalMs(noProgressCount: Int): Long =
+        if (noProgressCount >= LOW_FREQ_AFTER) LOW_FREQ_INTERVAL_MS
+        else BASE_INTERVAL_MS shl noProgressCount.coerceIn(0, MAX_BACKOFF_SHIFT)
 
     /**
      * 这部剧现在该不该补标题。
