@@ -18,18 +18,22 @@ class VideoDownloadManager(private val client: OkHttpClient) {
         val totalLength: Long,
         val file: File,
         val downloadedRanges: MutableList<LongRange> = mutableListOf(),
+        // 已排产（已提交 / 正在下 / 已下完）的区间。用「从请求位置起的第一处空缺」来排新任务，
+        // 既不会重复排同一段，也不会因为某段失败而在中间留永远补不上的洞。
+        val scheduledRanges: MutableList<LongRange> = mutableListOf(),
         val running: AtomicBoolean = AtomicBoolean(true),
         val writeLock: ReentrantLock = ReentrantLock(),
         val condition: java.util.concurrent.locks.Condition = writeLock.newCondition(),
-        val refreshUrl: (suspend () -> String?)? = null,
-        val downloadingRanges: MutableSet<Long> = ConcurrentHashMap.newKeySet() // 防止同一块重复下载
+        val refreshUrl: (suspend () -> String?)? = null
     )
 
     private val tasks = ConcurrentHashMap<String, DownloadTask>()
     // 最近一次 HTTP 状态码，排障用
     private val lastCode = java.util.concurrent.atomic.AtomicInteger(0)
-    // 线程池大小可以动态调整，但基础给 16 个足够了
-    private val executor = Executors.newFixedThreadPool(16) { r ->
+    // 线程池 24、排产窗口 16：正常播放只占 16 条连接（窗口限制），
+    // 多出来的 8 条专门给「播放器临时发起的另一处请求」用——起播时的 moov 尾块、seek 后的新位置，
+    // 否则这些请求会被已经占满线程池的预读挡住，实测尾块要多等 1.4 秒。
+    private val executor = Executors.newFixedThreadPool(24) { r ->
         Thread(r, "proxy-range-dl").apply { isDaemon = true }
     }
 
@@ -62,50 +66,105 @@ class VideoDownloadManager(private val client: OkHttpClient) {
     // 🌟 增加 downloadThreads 参数，支持并发预读
     fun downloadRangeAsync(id: String, start: Long, downloadThreads: Int) {
         val task = tasks[id] ?: return
-        
-        // 计算当前起始块的索引
-        val startChunkIndex = start / CHUNK_SIZE
-        val totalChunks = (task.totalLength + CHUNK_SIZE - 1) / CHUNK_SIZE
+        if (start < 0 || start >= task.totalLength) return
 
-        // 计算需要预读的并发数量，最大不超过用户设置
         val readAheadCount = downloadThreads.coerceIn(1, 16)
+        val lastByte = task.totalLength - 1
+        val ranges = ArrayList<Pair<Long, Long>>(readAheadCount)
 
-        // 把当前块和后续块一起提交
-        for (i in 0 until readAheadCount) {
-            val targetChunkIndex = startChunkIndex + i
-            if (targetChunkIndex >= totalChunks) break
+        // 排产窗口的起点是「已下载数据的连续末端」，不是请求位置。
+        // 这样窗口宽度固定为 readAheadCount 片（16 档就是 16×1MB=16MB 预读），
+        // 不会因为播放器每读一小段就往前顶、把整部片子提前排完。
+        // 第一段**从请求位置开始**，其后按 CHUNK_SIZE 对齐向后：
+        // 如果分片永远按文件 0 点对齐，播放器要的第一个字节可能落在片内接近 1MB 处，
+        // 增量登记再快也得先把片头那部分下完。从 start 起下，真正要读的字节最早落盘。
+        task.writeLock.withLock {
+            mergeRanges(task.downloadedRanges)
+            mergeRanges(task.scheduledRanges)
+            val downloadedEnd = task.downloadedRanges
+                .firstOrNull { start in it.first..it.last }?.last ?: (start - 1)
+            var cursor = maxOf(downloadedEnd + 1, start)
+            var examined = 0
+            while (examined < readAheadCount && cursor <= lastByte) {
+                val rangeEnd = ((cursor / CHUNK_SIZE + 1) * CHUNK_SIZE - 1).coerceAtMost(lastByte)
+                val covered = task.scheduledRanges.any { it.first <= cursor && it.last >= rangeEnd }
+                if (!covered) {
+                    ranges.add(cursor to rangeEnd)
+                    task.scheduledRanges.add(cursor..rangeEnd)
+                }
+                cursor = rangeEnd + 1
+                examined++
+            }
+            mergeRanges(task.scheduledRanges)
+        }
 
-            val chunkStart = targetChunkIndex * CHUNK_SIZE
-            // 如果该分片已经下载或正在下载，跳过
-            if (getDownloadedRange(id, chunkStart) != -1L) continue
-            if (!task.downloadingRanges.add(chunkStart)) continue
-
-            val chunkEnd = ((targetChunkIndex + 1) * CHUNK_SIZE - 1).coerceAtMost(task.totalLength - 1)
-
+        for ((rangeStart, rangeEnd) in ranges) {
             executor.execute {
+                var success = false
                 try {
                     val t0 = System.currentTimeMillis()
-                    var success = downloadRange(id, task, chunkStart, chunkEnd)
+                    success = downloadRange(id, task, rangeStart, rangeEnd)
                     if (!success) {
                         // 直链过期刷新机制
-                        android.util.Log.d("VideoDL", "chunk fail id=$id start=$start chunk=$chunkStart cost=${System.currentTimeMillis() - t0}ms url=${task.url.take(90)}")
+                        android.util.Log.d("VideoDL", "chunk fail id=$id start=$start chunk=$rangeStart cost=${System.currentTimeMillis() - t0}ms url=${task.url.take(90)}")
                         task.refreshUrl?.let { refresh ->
                             val tr = System.currentTimeMillis()
                             val newUrl = kotlinx.coroutines.runBlocking { refresh() }
-                            android.util.Log.d("VideoDL", "refresh id=$id chunk=$chunkStart got=${newUrl?.take(60)} cost=${System.currentTimeMillis() - tr}ms")
+                            android.util.Log.d("VideoDL", "refresh id=$id chunk=$rangeStart got=${newUrl?.take(60)} cost=${System.currentTimeMillis() - tr}ms")
                             if (newUrl != null) {
                                 task.url = newUrl
-                                success = downloadRange(id, task, chunkStart, chunkEnd)
-                                android.util.Log.d("VideoDL", "retry after refresh id=$id chunk=$chunkStart success=$success code=${lastCode.get()}")
+                                success = downloadRange(id, task, rangeStart, rangeEnd)
+                                android.util.Log.d("VideoDL", "retry after refresh id=$id chunk=$rangeStart success=$success code=${lastCode.get()}")
                             }
                         } ?: android.util.Log.d("VideoDL", "refresh 不可用（无 refreshUrl 闭包） id=$id")
                     } else if (System.currentTimeMillis() - t0 > 8_000L) {
-                        android.util.Log.d("VideoDL", "slow chunk id=$id chunk=$chunkStart cost=${System.currentTimeMillis() - t0}ms")
+                        android.util.Log.d("VideoDL", "slow chunk id=$id chunk=$rangeStart cost=${System.currentTimeMillis() - t0}ms")
                     }
                 } finally {
-                    task.downloadingRanges.remove(chunkStart)
+                    if (!success) {
+                        // 这段彻底失败：把「已排产」和「已下载」里的这一段都撤掉，
+                        // 下次有请求落到这里时会重新排产，不会留下永远补不上的洞。
+                        task.writeLock.withLock {
+                            subtractRange(task.scheduledRanges, rangeStart, rangeEnd)
+                            subtractRange(task.downloadedRanges, rangeStart, rangeEnd)
+                        }
+                        android.util.Log.d("VideoDL", "chunk 放弃并撤销登记 id=$id chunk=$rangeStart-$rangeEnd")
+                    }
                 }
             }
+        }
+    }
+
+    /** 从 ranges 里挖掉 [from, to]，其余部分保留（含被切断的片段）。 */
+    private fun subtractRange(ranges: MutableList<LongRange>, from: Long, to: Long) {
+        if (from > to) return
+        if (ranges.isEmpty()) return
+        val out = ArrayList<LongRange>(ranges.size + 1)
+        for (r in ranges) {
+            if (r.last < from || r.first > to) {
+                out.add(r)
+            } else {
+                if (r.first < from) out.add(r.first..(from - 1))
+                if (r.last > to) out.add((to + 1)..r.last)
+            }
+        }
+        ranges.clear()
+        ranges.addAll(out)
+        mergeRanges(ranges)
+    }
+
+    /**
+     * 把「已经真正落盘的字节」登记成可读区间并唤醒等数据的代理请求。
+     * 以前只在整块下完才登记，导致播放器必须等满一整块（1MB）才拿到第一个字节；
+     * 起播/seek 到没缓存的位置时就是这个等待在转圈。改成边写边登记（每 PROGRESS_STEP 一次），
+     * 首字节等待就从「等一整块」变成「等第一小段」。
+     */
+    private fun markProgress(task: DownloadTask, start: Long, end: Long) {
+        if (end < start) return
+        task.writeLock.withLock {
+            task.downloadedRanges.add(start..end)
+            mergeRanges(task.downloadedRanges)
+            task.condition.signalAll()
         }
     }
 
@@ -138,6 +197,7 @@ class VideoDownloadManager(private val client: OkHttpClient) {
                     raf.seek(start)
                     val buffer = ByteArray(BUFFER_SIZE)
                     var totalRead = 0L
+                    var lastMarked = 0L
                     body.byteStream().use { input ->
                         while (task.running.get() && totalRead < (end - start + 1)) {
                             val toRead = minOf(
@@ -148,6 +208,10 @@ class VideoDownloadManager(private val client: OkHttpClient) {
                             if (read == -1) break
                             raf.write(buffer, 0, read)
                             totalRead += read
+                            if (totalRead - lastMarked >= PROGRESS_STEP) {
+                                markProgress(task, start, start + totalRead - 1)
+                                lastMarked = totalRead
+                            }
                         }
                     }
                     if (totalRead == (end - start + 1)) {
@@ -159,6 +223,7 @@ class VideoDownloadManager(private val client: OkHttpClient) {
                         true
                     } else {
                         android.util.Log.d("VideoDL", "short read start=$start end=$end read=$totalRead need=${end - start + 1} code=${res.code} 停下原因=${if (!task.running.get()) "task已停止" else "流提前结束"}")
+                        if (totalRead > 0) markProgress(task, start, start + totalRead - 1)
                         false
                     }
                 }
@@ -225,7 +290,13 @@ class VideoDownloadManager(private val client: OkHttpClient) {
     }
 
     companion object {
-        private const val CHUNK_SIZE = 1L * 1024 * 1024 // 1MB 分片
+        // 分片大小保持 1MB。实测把分片放大到 4MB 会让「顺序可用」的推进速度
+        // 掉到 216KB/s（播放器要 0.83~1.2MB/s），因为播放器只能从「从读点起连续的那一段」里读，
+        // 而这一段只能由一条连接按序写出来——分片越大，等这一条连接的时间越长。
+        private const val CHUNK_SIZE = 1L * 1024 * 1024
         private const val BUFFER_SIZE = 128 * 1024
+        // 边下边登记的粒度：每写满这么多字节就把已落盘区间登记为可读，唤醒等待中的代理请求。
+        // 取一个缓冲区大小，首字节等待从「等满一整片（约 4 秒）」降到「等 128KB（约 1 秒内）」。
+        private const val PROGRESS_STEP = 128L * 1024
     }
 }

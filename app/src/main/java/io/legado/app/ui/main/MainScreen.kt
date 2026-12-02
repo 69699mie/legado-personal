@@ -774,10 +774,13 @@ fun MainScreen(
         // 全局播放器与加载遮罩
         if (isVideoPlaying && videoUiState.playUrl == null && videoUiState.currentPlayFile != null) {
             Box(modifier = Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
+                // 与播放页首帧前的加载态（VideoRouteScreen 里的「正在加载中…」）保持完全一致：
+                // 圈 36dp、间距 12dp、字号 14sp、同一套点动画。直链解析完切到播放器时，
+                // 圈的大小/位置、文字都不变，用户只看到同一个加载态，不会闪一次不同的文案。
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    androidx.compose.material3.CircularProgressIndicator(color = Color.White)
-                    Spacer(modifier = Modifier.height(16.dp))
-                    AnimatedLoadingDots(color = Color.White, fontSize = 16.sp, text = "正在获取播放地址")
+                    androidx.compose.material3.CircularProgressIndicator(color = Color.White, modifier = Modifier.size(36.dp))
+                    Spacer(modifier = Modifier.height(12.dp))
+                    AnimatedLoadingDots(color = Color.White, fontSize = 14.sp, text = "正在加载中")
                 }
             }
         }

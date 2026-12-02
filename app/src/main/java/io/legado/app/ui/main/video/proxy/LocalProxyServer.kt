@@ -8,7 +8,8 @@ class LocalProxyServer(
     private val downloadManager: VideoDownloadManager
 ) : NanoHTTPD(0) {
 
-    private val registry = mutableMapOf<String, VideoInfo>()
+    // 并发容器：serve() 在 NanoHTTPD 线程里读，registerVideo/updateVideoThreads 在主线程里写
+    private val registry = java.util.concurrent.ConcurrentHashMap<String, VideoInfo>()
 
     data class VideoInfo(
         val url: String,
@@ -33,6 +34,19 @@ class LocalProxyServer(
 
     fun proxyUrlFor(id: String): String =
         "http://127.0.0.1:$listeningPort/$id"
+
+    /**
+     * 线程数（预读窗口片数）改了要即时生效：
+     * 只替换登记值，不重建任务、不重新起播，当前这一集从下一个请求起按新片数排产。
+     */
+    fun updateVideoThreads(id: String, downloadThreads: Int) {
+        registry[id]?.let { info ->
+            if (info.downloadThreads != downloadThreads) {
+                registry[id] = info.copy(downloadThreads = downloadThreads)
+                android.util.Log.d("Proxy", "线程数更新 id=$id threads=$downloadThreads")
+            }
+        }
+    }
 
     override fun serve(session: IHTTPSession): Response {
         val id = session.uri.removePrefix("/").substringBefore("?")

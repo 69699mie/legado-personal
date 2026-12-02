@@ -110,9 +110,11 @@ import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
@@ -155,12 +157,15 @@ import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.audio.AudioCapabilities
+import androidx.media3.exoplayer.audio.AudioRendererEventListener
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
 import androidx.media3.exoplayer.audio.TeeAudioProcessor
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.session.MediaSession
 import androidx.media3.ui.CaptionStyleCompat
@@ -191,6 +196,7 @@ import sh.calvin.reorderable.ReorderableItem
 import sh.calvin.reorderable.rememberReorderableLazyListState
 import java.io.File
 import java.text.SimpleDateFormat
+import java.util.ArrayList
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.TimeUnit
@@ -811,7 +817,7 @@ private fun SettingsDialog(uiState: VideoUiState, viewModel: VideoScraperViewMod
             }
         }
     }
-    if (showThreadSelection) { AlertDialog(onDismissRequest = { showThreadSelection = false }, title = { AppText("极速播放线程数", fontWeight = FontWeight.Bold) }, text = { Column { listOf(3, 6, 10, 16, 24, 32).forEach { count -> Row(modifier = Modifier.fillMaxWidth().clickable { viewModel.saveDownloadThreads(count); showThreadSelection = false }.padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) { AppText("$count", modifier = Modifier.weight(1f)); if (uiState.downloadThreads == count) Icon(Icons.Default.Check, contentDescription = null, tint = Color(0xFF333333)) } } } }, confirmButton = { TextButton(onClick = { showThreadSelection = false }) { AppText("取消") } }) }
+    if (showThreadSelection) { AlertDialog(onDismissRequest = { showThreadSelection = false }, title = { AppText("极速播放线程数", fontWeight = FontWeight.Bold) }, text = { Column { listOf(3, 6, 10, 16).forEach { count -> Row(modifier = Modifier.fillMaxWidth().clickable { viewModel.saveDownloadThreads(count); showThreadSelection = false }.padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) { AppText("$count", modifier = Modifier.weight(1f)); if (uiState.downloadThreads == count) Icon(Icons.Default.Check, contentDescription = null, tint = Color(0xFF333333)) } } } }, confirmButton = { TextButton(onClick = { showThreadSelection = false }) { AppText("取消") } }) }
     if (showBannerLogicSelection) { AlertDialog(onDismissRequest = { showBannerLogicSelection = false }, title = { AppText("首页轮播海报显示逻辑", fontWeight = FontWeight.Bold) }, text = { Column { listOf("智能推荐", "最近新增", "最近播放").forEach { logic -> Row(modifier = Modifier.fillMaxWidth().clickable { viewModel.saveBannerLogic(logic); showBannerLogicSelection = false }.padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) { AppText(logic, modifier = Modifier.weight(1f)); if (uiState.bannerLogic == logic) Icon(Icons.Default.Check, contentDescription = null, tint = Color(0xFF333333)) } } } }, confirmButton = { TextButton(onClick = { showBannerLogicSelection = false }) { AppText("取消") } }) }
     if (showCategoryOrderDialog) CategoryOrderDialog(uiState, viewModel, onDismiss = { showCategoryOrderDialog = false })
 }
@@ -1371,6 +1377,8 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
     // 淡出期间要显示的文案快照：seekMessage 一置 null，若直接读它，文字会当场变空串，
     // 只剩内边距撑出的一个小黑块在淡出（实测就是"闪一下小方块"）。存一份，和顶部提示同一套做法。
     var lastSeekMessage by remember { mutableStateOf<String?>(null) }
+    // 提示计时用的自增 token：文案没变也要重新计时（否则第二下双击可能不显示/提前消失）
+    var seekMessageToken by remember { mutableLongStateOf(0L) }
     // 双击快进/快退的提示文案累加：实际每次仍跳 10 秒，连续点只让"已快进 N 秒"的数字往上走
     var seekMsgAccumSec by remember { mutableLongStateOf(0L) }
     var seekMsgDir by remember { mutableIntStateOf(0) }
@@ -1481,8 +1489,19 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
         }
     }
 
+    // 响度匹配：常开，不提供关闭开关（阶段二定稿）。
+    // 目标 -15 LUFS；只在片源偏轻时补，下限锁 0 绝不衰减；上限 +8dB；峰值护栏 -1dBFS。
+    // 片源本来就够响时走 unity 直通，一个字节都不改。
+    val loudnessProcessor = remember {
+        LoudnessGainProcessor().apply { applyInitialLevel(LoudnessGainProcessor.LEVEL_ADAPT, 0) }
+    }
+
     val exoPlayer = remember {
-        val renderersFactory = buildVideoRenderersFactory(context, videoSettingsRepository.autoIntroOutroEnabled)
+        val renderersFactory = buildVideoRenderersFactory(
+            context,
+            videoSettingsRepository.autoIntroOutroEnabled,
+            loudnessProcessor
+        )
 
         // 🌟 修复 OOM：强制限制缓冲区上限为 96MB，防止高码率视频撑爆内存（时间优先）
         val loadControl = DefaultLoadControl.Builder()
@@ -1858,6 +1877,16 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
         isPlaying = true
     }
 
+    // 线程数（预读窗口片数）设置改了要即时生效：只更新代理里登记的片数，不重新起播、不影响当前播放
+    LaunchedEffect(currentFile.fid, downloadThreads) {
+        proxyServer.updateVideoThreads(currentFile.fid, downloadThreads)
+    }
+
+    // 换集：上一集的响度统计与增益作废，从 0dB 重新收敛（同集内拖进度不清，避免来回波动）
+    LaunchedEffect(currentFile.fid) {
+        loudnessProcessor.resetForNewItem()
+    }
+
     LaunchedEffect(currentFile.fid, isPlaying) {
         // 播放中每 10 秒写一次；暂停/退出/切集/播完/拖完松手另有补写点
         while (isPlaying) {
@@ -2214,13 +2243,22 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
         }
     }
 
-    LaunchedEffect(showControls, isPlaying, gestureType, showSettingsPanel, showEpisodeDrawer, partyState.pending.size) {
+    LaunchedEffect(showControls, isPlaying, gestureType, showSettingsPanel, showEpisodeDrawer, partyState.pending.size, showSpeedMenu) {
         // 有申请在等房主点头时，控制条不收：否则左侧「一起看」按钮跟着一起消失，房主根本点不到
         if (partyState.isHost && partyState.pending.isNotEmpty()) return@LaunchedEffect
-        if (showControls && isPlaying && !isLocked && gestureType.isEmpty() && !showSettingsPanel && !showEpisodeDrawer && !isInPip.value && !isDraggingSeekBar) { delay(3000); showControls = false }
+        // 倍速条展开期间不自动隐藏：用户正要点档位时面板突然消失，会被误判成「点了没反应」
+        if (showControls && isPlaying && !isLocked && gestureType.isEmpty() && !showSettingsPanel && !showEpisodeDrawer && !isInPip.value && !isDraggingSeekBar && !showSpeedMenu) { delay(3000); showControls = false }
     }
+    // 倍速条从属控制条：不管从哪条路径收起控制条（手点空白 / 3 秒自动隐藏 / 锁屏 / 进画中画），
+    // 倍速条都必须一起折叠。否则下次唤出控制条，倍速条还挂着展开态（用户实测的「隐藏不了」）。
+    LaunchedEffect(showControls) { if (!showControls) showSpeedMenu = false }
     LaunchedEffect(isLocked, showUnlockIcon) { if (isLocked && showUnlockIcon) { delay(3000); showUnlockIcon = false } }
-    LaunchedEffect(seekMessage) { if (seekMessage != null) { lastSeekMessage = seekMessage; delay(1500); seekMessage = null } }
+    // 双击快进/快退提示：只做「轻提示」，800ms 后淡出（与长按 2.0x 提示同一节奏）。
+    // 用自增 token 做 key：连续双击时即使文案一模一样（状态值相等的赋值不会触发重组），
+    // 也能重新计时，不会出现「第二下提示不显示/提前消失」。
+    LaunchedEffect(seekMessageToken) {
+        if (seekMessage != null) { lastSeekMessage = seekMessage; delay(800); seekMessage = null }
+    }
 
     BackHandler {
         // 锁屏状态下，返回键 / 全面屏返回手势只解锁，不退出播放
@@ -2277,6 +2315,9 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
         )
     }
 
+    // 底部控制面板的实测高度（像素）：手势层的底部让位按它算，不再用写死的 128/236dp
+    var controlsPanelHeightPx by remember { mutableIntStateOf(0) }
+
     // 手势层单独做成一个覆盖层：放在视频之上、控制条之下。
     // 之前把 pointerInput 直接挂在根 Box 上，会跟底下的按钮抢事件，导致倍速/暂停/选集全点不动。
     // 修法：控制条显示时，用 padding 把顶部工具栏、底部控制面板、左右侧边按钮这三块区域从手势层里挖掉，
@@ -2284,12 +2325,13 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
     val controlsShown = showControls && !isLocked && !isInPip.value
     val gesturePadH = if (controlsShown) 64.dp else 0.dp
     val gesturePadTop = if (controlsShown) 60.dp else 0.dp
-    // 倍速档位展开时控制面板会向上长高，底部要让出的区域也要跟着变大，否则档位点不动
-    val gesturePadBottom = when {
-        controlsShown && showSpeedMenu -> 236.dp
-        controlsShown -> 128.dp
-        else -> 0.dp
-    }
+    // 底部让位不再写死 128dp / 236dp：控制面板的高度会随「倍速条展开」「横竖屏」「导航栏」「字体缩放」变，
+    // 写死值和实际高度对不上时，面板上沿之上会多出一条「既不属于面板、也不属于手势层」的死区，
+    // 实测表现就是「点控制条没反应、连点几次才收起」。这里改成由面板自己上报实测高度。
+    val controlsDensity = LocalDensity.current
+    val gesturePadBottom = if (controlsShown && controlsPanelHeightPx > 0) {
+        with(controlsDensity) { controlsPanelHeightPx.toDp() }
+    } else 0.dp
     val gestureLayer = Modifier.fillMaxSize()
         .padding(start = gesturePadH, end = gesturePadH, top = gesturePadTop, bottom = gesturePadBottom)
         .pointerInput(isLocked, isInPip.value, showControls) {
@@ -2404,11 +2446,13 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
                     offset.x < size.width * 0.25f -> {
                         exoPlayer.seekTo((exoPlayer.currentPosition - 10000).coerceAtLeast(0))
                         seekMessage = "已快退 ${nextAccumSec(-1)} 秒"
+                        seekMessageToken++
                         pushLocalAction()
                     }
                     offset.x > size.width * 0.75f -> {
                         exoPlayer.seekTo((exoPlayer.currentPosition + 10000).coerceAtMost(if (duration > 0) duration else Long.MAX_VALUE))
                         seekMessage = "已快进 ${nextAccumSec(1)} 秒"
+                        seekMessageToken++
                         pushLocalAction()
                     }
                     else -> {
@@ -2710,12 +2754,16 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
                     IconButton(onClick = { showSettingsPanel = true }) { Icon(Icons.Default.Settings, contentDescription = "设置", tint = Color.White) }
                 }
 
-                Box(modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = if (isLandscape) 40.dp else 12.dp).widthIn(max = if (isLandscape) 600.dp else 360.dp).fillMaxWidth(0.9f).background(Color(0xB31A1A1A), RoundedCornerShape(16.dp)).border(1.dp, Color.White.copy(alpha = 0.1f), RoundedCornerShape(16.dp)).padding(horizontal = 12.dp, vertical = 8.dp)) {
+                // 底部控制面板。
+                // 1) onGloballyPositioned 上报实测高度，手势层底部让位按它算（消除写死高度造成的死区）；
+                // 2) 面板自身可点击=收起控制条（和点画面空白一致）；子控件（按钮/进度条/档位）先消费，不受影响。
+                Box(modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = if (isLandscape) 40.dp else 12.dp).widthIn(max = if (isLandscape) 600.dp else 360.dp).fillMaxWidth(0.9f).background(Color(0xB31A1A1A), RoundedCornerShape(16.dp)).border(1.dp, Color.White.copy(alpha = 0.1f), RoundedCornerShape(16.dp)).onGloballyPositioned { controlsPanelHeightPx = it.size.height }.clickable(indication = null, interactionSource = remember { MutableInteractionSource() }) { showControls = false }.padding(horizontal = 12.dp, vertical = 8.dp)) {
                     Column(modifier = Modifier.fillMaxWidth()) {
                         // 倍速直选条：点 1.0x 直接在控制条内展开，点一下目标档位就生效，不再走会被裁掉的浮层菜单
                         if (showSpeedMenu) {
                             Row(
-                                modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                                // 这一行整体吃掉点击（空操作）：点偏到档位之间的缝里不该把整个控制条收掉
+                                modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp).clickable(indication = null, interactionSource = remember { MutableInteractionSource() }) {},
                                 horizontalArrangement = Arrangement.SpaceEvenly,
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
@@ -2772,7 +2820,7 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
                         }
                         Spacer(modifier = Modifier.height(4.dp))
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                            Text(text = "${playbackSpeed}x", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold, modifier = Modifier.combinedClickable(
+                            Text(text = "${playbackSpeed}x", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(8.dp).combinedClickable(
                                 onClick = { showSpeedMenu = !showSpeedMenu },
                                 onLongClick = {
                                     // 长按秒回 1.0，不看菜单也能恢复
@@ -2782,29 +2830,29 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
                                     showSpeedMenu = false
                                     playerToastMessage = "已恢复 1.0x"
                                 }
-                            ).padding(8.dp))
+                            ))
                             Row(modifier = Modifier.weight(1f), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
-                                if (isLandscape) AppText(text = if (introEndMs > 0) formatIntroOutro((introEndMs / 1000L).toInt()) else "片头", color = Color.White, fontSize = 12.sp, modifier = Modifier.combinedClickable(
+                                if (isLandscape) AppText(text = if (introEndMs > 0) formatIntroOutro((introEndMs / 1000L).toInt()) else "片头", color = Color.White, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp).combinedClickable(
                                     onClick = { if (currentPosition > 0L) { introEndMs = currentPosition; introSrc = "manual"; viewModel.saveEpisodeIntroOutro(currentFile.fid, episodeKey, introEndMs, outroStartMs, introSource = "manual", outroSource = if (outroStartMs > 0L) outroSrc.ifBlank { "auto" } else "auto") } },
                                     onLongClick = {
                                         // 清空只清「当前剧当前季」的片头，片尾原样保留；不写 manual 0
                                         viewModel.clearSeasonIntroOutro(latestSeries.title, season, clearIntro = true)
                                         introEndMs = 0L; introSrc = ""
                                     }
-                                ).padding(horizontal = 8.dp, vertical = 4.dp))
+                                ))
                                 IconButton(onClick = { val videos = sortedVideos; val idx = videos.indexOfFirst { it.fid == currentFile.fid }; if (idx > 0) viewModel.playVideo(context, latestSeries, videos[idx - 1]) }, modifier = Modifier.size(36.dp)) { Icon(Icons.Default.SkipPrevious, null, tint = Color.White, modifier = Modifier.size(24.dp)) }
                                 IconButton(onClick = { togglePlayPause(); pushLocalAction() }, modifier = Modifier.size(40.dp)) { Icon(if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow, null, tint = Color.White, modifier = Modifier.size(28.dp)) }
                                 IconButton(onClick = { val videos = sortedVideos; val idx = videos.indexOfFirst { it.fid == currentFile.fid }; if (idx != -1 && idx < videos.size - 1) viewModel.playVideo(context, latestSeries, videos[idx + 1]) }, modifier = Modifier.size(36.dp)) { Icon(Icons.Default.SkipNext, null, tint = Color.White, modifier = Modifier.size(24.dp)) }
-                                if (isLandscape) AppText(text = if (outroStartMs > 0 && duration > outroStartMs) formatIntroOutro(((duration - outroStartMs) / 1000L).toInt()) else "片尾", color = Color.White, fontSize = 12.sp, modifier = Modifier.combinedClickable(
+                                if (isLandscape) AppText(text = if (outroStartMs > 0 && duration > outroStartMs) formatIntroOutro(((duration - outroStartMs) / 1000L).toInt()) else "片尾", color = Color.White, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp).combinedClickable(
                                     onClick = { if (duration > 0 && currentPosition in 1 until duration) { outroStartMs = currentPosition; outroSrc = "manual"; viewModel.saveEpisodeIntroOutro(currentFile.fid, episodeKey, introEndMs, outroStartMs, introSource = if (introEndMs > 0L) introSrc.ifBlank { "auto" } else "auto", outroSource = "manual"); warnedFid = null } },
                                     onLongClick = {
                                         // 清空只清「当前剧当前季」的片尾，片头原样保留
                                         viewModel.clearSeasonIntroOutro(latestSeries.title, season, clearIntro = false)
                                         outroStartMs = 0L; outroSrc = ""; warnedFid = null
                                     }
-                                ).padding(horizontal = 8.dp, vertical = 4.dp))
+                                ))
                             }
-                            if (isLandscape) AppText(text = "选集", color = Color.White, modifier = Modifier.clickable { showEpisodeDrawer = true }.padding(8.dp)) else Spacer(modifier = Modifier.width(32.dp))
+                            if (isLandscape) AppText(text = "选集", color = Color.White, modifier = Modifier.padding(8.dp).clickable { showEpisodeDrawer = true }) else Spacer(modifier = Modifier.width(32.dp))
                         }
                     }
                 }
@@ -3153,7 +3201,11 @@ private fun hasCompressedAudioDecoder(): Boolean = try {
  * 3) 打开 AudioTrack 的 playbackParams，硬解出的 PCM 才能被倍速。
  */
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-private fun buildVideoRenderersFactory(context: Context, enableAudioTap: Boolean): DefaultRenderersFactory {
+private fun buildVideoRenderersFactory(
+    context: Context,
+    enableAudioTap: Boolean,
+    loudnessProcessor: LoudnessGainProcessor
+): DefaultRenderersFactory {
     // 声道上限按「这台设备最终能出几个声道」定，而不是 AudioCapabilities 宣称的能力：
     // 小米 13 宣称 ≥6，但喇叭只有两个声道，5.1 会被 AudioFlinger 降混、电平被压掉 → 只开 2 声道，交给解码器按标准系数降混
     val outputChannels = resolveOutputChannelLimit(context)
@@ -3167,24 +3219,10 @@ private fun buildVideoRenderersFactory(context: Context, enableAudioTap: Boolean
         val downmixGain = 1.0f
         ChannelMixingAudioProcessor().apply {
             // 注意：只要处理器挂上去，每一种输入声道数都必须有对应矩阵，否则 onConfigure 会抛 UnhandledAudioFormatException。
-            // 1~6 用 media3 内置系数（2->2 是单位矩阵，等于直通），7.1(8ch) 内置没有，按 AC3 规则自己配一份。
-            listOf(6, 5, 4, 3, 2, 1).forEach { src ->
-                runCatching {
-                    val matrix = ChannelMixingMatrix.createForConstantPower(src, 2)
-                    // 2.0 内容是单位矩阵（直通），不能再压，否则普通立体声会平白小 3dB
-                    putChannelMixingMatrix(if (src == 2) matrix else matrix.scaleBy(downmixGain))
-                }
-            }
-            runCatching {
-                // 7.1: FL, FR, FC, LFE, BL, BR, SL, SR
-                putChannelMixingMatrix(
-                    ChannelMixingMatrix(
-                        8, 2, floatArrayOf(
-                            /* left  */ 1f, 0f, 0.7071f, 0.5f, 0.7071f, 0f, 0.7071f, 0f,
-                            /* right */ 0f, 1f, 0.7071f, 0.5f, 0f, 0.7071f, 0f, 0.7071f
-                        ).map { it * downmixGain }.toFloatArray()
-                    )
-                )
+            // 曾经只登记 1~6 和 8，结果杜比全景声音轨（解码成 12 声道）一切换就让整条音轨报错播不出来，
+            // 现在 1~16 全覆盖（含 6.1/7.1/7.1.4），系数规则见 DownmixMatrices.kt。
+            downmixSourceCounts().forEach { src ->
+                runCatching { putChannelMixingMatrix(buildDownmixMatrix(src, downmixGain)) }
             }
         }
     } else {
@@ -3198,7 +3236,9 @@ private fun buildVideoRenderersFactory(context: Context, enableAudioTap: Boolean
         ): AudioSink {
             // 采集器放在降混之后：拿到的就是最终 2.0 PCM，片头片尾比对只需要声道一致的信号
             val audioTap = if (enableAudioTap) TeeAudioProcessor(EpisodeAudioCapture) else null
-            val processors = listOfNotNull(downmixProcessor, audioTap)
+            // 顺序很重要：降混 → 声纹采集（必须是原始电平，片头片尾识别不受增益影响）
+            // → 响度匹配（阶段二：自适应 LUFS + 软限幅）
+            val processors = listOfNotNull(downmixProcessor, audioTap, loudnessProcessor)
             return DefaultAudioSink.Builder(context)
                 .setAudioCapabilities(AudioCapabilities(intArrayOf(C.ENCODING_PCM_16BIT), outputChannels))
                 .apply { if (processors.isNotEmpty()) setAudioProcessors(processors.toTypedArray()) }
@@ -3206,6 +3246,9 @@ private fun buildVideoRenderersFactory(context: Context, enableAudioTap: Boolean
                 .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
                 .build()
         }
+
+        // 注：DRC 判定实验用的替换渲染器与峰值测量器均已撤除，正片音频链固定为：
+        // 降混 → 声纹采集 → 响度匹配（自适应 LUFS），不再有任何调试开关。
     }
     // 只声明 PCM 16bit，就不再要浮点输出（原先「要浮点」和「只声明 16bit」两处说法不一致）
     factory.setEnableAudioFloatOutput(false)
@@ -3248,11 +3291,17 @@ fun resolveOutputChannelLimit(context: Context): Int {
     return minOf(channels, capability).coerceAtLeast(2)
 }
 
-/** 播放器音频属性：媒体/电影用途，并主动退出系统空间音频（避免多声道被 spatializer 接管后倍速失效 / 音量被再压一层） */
+/**
+ * 播放器音频属性：媒体用途 + 音乐内容类型，并主动退出系统空间音频（避免多声道被 spatializer 接管后倍速失效）。
+ *
+ * content type 用 MUSIC 而不是 MOVIE：空口实测（小米 13 / MIUI）同一集同音量下，声明 MOVIE 时
+ * AudioPolicy 走影院音效分支，整体电平被压（听感比夸克小一截，要把系统音量顶到 60% 才够）；
+ * 夸克声明的是 AUDIO_CONTENT_TYPE_MUSIC。改成 MUSIC 与之一致，响度对齐。
+ */
 private fun buildVideoAudioAttributes(): androidx.media3.common.AudioAttributes {
     val builder = androidx.media3.common.AudioAttributes.Builder()
         .setUsage(C.USAGE_MEDIA)
-        .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+        .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
         // 原先这里写 true（「我这段内容是空间音频」），同时又要求「不要做空间处理」，自相矛盾；
         // 现在统一成「不是空间音频内容 + 系统不要做空间化」
         .setIsContentSpatialized(false)

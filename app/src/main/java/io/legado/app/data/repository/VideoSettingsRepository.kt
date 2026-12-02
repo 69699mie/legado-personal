@@ -49,6 +49,19 @@ class VideoSettingsRepository(context: Context) {
         get() = prefs.getBoolean("auto_intro_outro", true)
         set(value) { prefs.edit().putBoolean("auto_intro_outro", value).apply() }
 
+    /**
+     * 响度匹配已定稿为「常开」，不再提供关档与微调：
+     * 读取一律返回 1（智适应），保留 key 只为兼容老版本写进去的 0/2，避免读到就改行为。
+     */
+    var loudnessBoostLevel: Int
+        get() = 1
+        set(value) { prefs.edit().putInt("loudness_boost_level", 1).apply() }
+
+    /** 微调已取消，读取一律 0；保留 key 兼容旧数据。 */
+    var loudnessTrimDb: Int
+        get() = 0
+        set(value) { prefs.edit().putInt("loudness_trim_db", 0).apply() }
+
     /** 后台自动补集标题（默认开：启动后悄悄补齐 TMDB 后来才有的集数标题；只补不删）。 */
     var autoTitleRefreshEnabled: Boolean
         get() = prefs.getBoolean("auto_title_refresh", true)
