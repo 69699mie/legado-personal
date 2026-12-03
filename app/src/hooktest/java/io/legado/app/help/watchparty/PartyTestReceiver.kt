@@ -121,6 +121,48 @@ object PartyTestCommands {
                     "librefresh start"
                 }
 
+                // 排障用：切换分片下载的请求形态
+                //   h1fast = HTTP/1.1 + 每片新连接 + 读超时 8s + 断点续传（350 默认）
+                //   h1pool = HTTP/1.1 + 连接池 + 读超时 8s + 断点续传（候选发包形态）
+                //   h1old  = HTTP/1.1 + 连接池 + 读超时 60s + 不续传（旧行为，对照用）
+                //   h2     = HTTP/2 + 每片新连接 + 读超时 8s + 断点续传
+                "netproto" -> {
+                    val mode = intent.getStringExtra("mode").orEmpty().ifEmpty { "h1fast" }
+                    val mgr = io.legado.app.ui.main.video.proxy.VideoDownloadManager
+                    when (mode) {
+                        "h2" -> { mgr.forceHttp1 = false; mgr.noPool = true; mgr.readTimeoutSec = 8; mgr.legacyNoResume = false }
+                        "h1pool" -> { mgr.forceHttp1 = true; mgr.noPool = false; mgr.readTimeoutSec = 8; mgr.legacyNoResume = false }
+                        "h1old" -> { mgr.forceHttp1 = true; mgr.noPool = false; mgr.readTimeoutSec = 60; mgr.legacyNoResume = true }
+                        "h2old" -> { mgr.forceHttp1 = false; mgr.noPool = false; mgr.readTimeoutSec = 60; mgr.legacyNoResume = true }
+                        else -> { mgr.forceHttp1 = true; mgr.noPool = true; mgr.readTimeoutSec = 8; mgr.legacyNoResume = false }
+                    }
+                    "netproto=$mode h1=${mgr.forceHttp1} noPool=${mgr.noPool} read=${mgr.readTimeoutSec}s legacy=${mgr.legacyNoResume}"
+                }
+
+                // 测试钩子：把下载侧整体限到指定带宽（KB/s，0=关闭），模拟弱网。
+                // 共享令牌桶，所有分片一起受同一额度约束；只影响下载，不影响本地代理读取。
+                "netlimit" -> {
+                    val kbps = intent.getIntExtra("kbps", 0)
+                    val mgr = io.legado.app.ui.main.video.proxy.VideoDownloadManager
+                    mgr.rateLimitKBps = kbps
+                    "netlimit=${mgr.rateLimitKBps}KBps (${"%.2f".format(mgr.rateLimitKBps / 1024.0)}MB/s)"
+                }
+
+                // 「确认保存」等价入口：不点屏幕，直接调设置页按钮背后同一个方法 saveSettings。
+                //   不带参数          = 原样保存（预期只落库，不发网盘请求、不重扫）
+                //   --es cookie 新值  = 模拟真换了 Cookie（预期 fetchQuarkFiles + 整库重扫）
+                //   --es tmdbKey 新值 = 只改 Key（预期同样不请求、不重扫）
+                "savesettings" -> {
+                    val vm = PartyTestBus.scraper ?: return@runCatching "savesettings vm=null"
+                    val repo = org.koin.core.context.GlobalContext.get()
+                        .get<io.legado.app.data.repository.VideoSettingsRepository>()
+                    val cookie = intent.getStringExtra("cookie") ?: repo.quarkCookie
+                    val key = intent.getStringExtra("tmdbKey") ?: repo.tmdbApiKey
+                    val url = intent.getStringExtra("tmdbUrl") ?: repo.tmdbBaseUrl
+                    vm.saveSettings(cookie, key, url)
+                    "savesettings cookie=${cookie.length}B key=${key.length}B url=$url"
+                }
+
                 // 影视库回归：按剧名找剧，列出集 fid（play 命令要用）
                 "find" -> {
                     val q = intent.getStringExtra("q").orEmpty()

@@ -793,7 +793,6 @@ fun MainScreen(
                 series = videoUiState.currentSeries!!,
                 currentFile = videoUiState.currentPlayFile!!,
                 viewModel = videoViewModel,
-                downloadThreads = videoUiState.downloadThreads,
                 onBack = {
                     // 🌟 修复点：退出播放器时，双重延迟强制重置 Insets 恢复底部导航栏
                     (context as? ComponentActivity)?.window?.let { window ->

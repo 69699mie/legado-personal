@@ -764,7 +764,6 @@ private fun SettingsDialog(uiState: VideoUiState, viewModel: VideoScraperViewMod
     var inputTmdbUrl by remember { mutableStateOf(uiState.tmdbBaseUrl) }
     var isCookieVisible by remember { mutableStateOf(false) }
     var isTmdbKeyVisible by remember { mutableStateOf(false) }
-    var showThreadSelection by remember { mutableStateOf(false) }
     var showBannerLogicSelection by remember { mutableStateOf(false) }
     var showCategoryOrderDialog by remember { mutableStateOf(false) }
     // 通道改为公共中继后不再需要服务器配置
@@ -783,7 +782,6 @@ private fun SettingsDialog(uiState: VideoUiState, viewModel: VideoScraperViewMod
                 AppText(text = "TMDB API 代理地址", color = Color.Black)
                 OutlinedTextField(value = inputTmdbUrl, onValueChange = { inputTmdbUrl = it }, modifier = Modifier.padding(vertical = 8.dp).fillMaxWidth(), maxLines = 1)
                 HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
-                Row(modifier = Modifier.fillMaxWidth().clickable { showThreadSelection = true }.padding(vertical = 8.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) { AppText("极速播放线程数", color = Color.Black); Row(verticalAlignment = Alignment.CenterVertically) { AppText("${uiState.downloadThreads} ", color = Color.Gray); Icon(Icons.Default.KeyboardArrowRight, null, tint = Color.Gray) } }
                 Row(modifier = Modifier.fillMaxWidth().clickable { showBannerLogicSelection = true }.padding(vertical = 8.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) { AppText("首页轮播海报显示逻辑", color = Color.Black); Row(verticalAlignment = Alignment.CenterVertically) { AppText(uiState.bannerLogic, color = Color.Gray); Icon(Icons.Default.KeyboardArrowRight, null, tint = Color.Gray) } }
                 Row(modifier = Modifier.fillMaxWidth().clickable { showCategoryOrderDialog = true }.padding(vertical = 8.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) { AppText("分类排序", color = Color.Black); Row(verticalAlignment = Alignment.CenterVertically) { Icon(Icons.Default.KeyboardArrowRight, null, tint = Color.Gray) } }
                 Row(modifier = Modifier.fillMaxWidth().clickable { viewModel.setAutoIntroOutro(!uiState.autoIntroOutro) }.padding(vertical = 8.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
@@ -817,7 +815,6 @@ private fun SettingsDialog(uiState: VideoUiState, viewModel: VideoScraperViewMod
             }
         }
     }
-    if (showThreadSelection) { AlertDialog(onDismissRequest = { showThreadSelection = false }, title = { AppText("极速播放线程数", fontWeight = FontWeight.Bold) }, text = { Column { listOf(3, 6, 10, 16).forEach { count -> Row(modifier = Modifier.fillMaxWidth().clickable { viewModel.saveDownloadThreads(count); showThreadSelection = false }.padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) { AppText("$count", modifier = Modifier.weight(1f)); if (uiState.downloadThreads == count) Icon(Icons.Default.Check, contentDescription = null, tint = Color(0xFF333333)) } } } }, confirmButton = { TextButton(onClick = { showThreadSelection = false }) { AppText("取消") } }) }
     if (showBannerLogicSelection) { AlertDialog(onDismissRequest = { showBannerLogicSelection = false }, title = { AppText("首页轮播海报显示逻辑", fontWeight = FontWeight.Bold) }, text = { Column { listOf("智能推荐", "最近新增", "最近播放").forEach { logic -> Row(modifier = Modifier.fillMaxWidth().clickable { viewModel.saveBannerLogic(logic); showBannerLogicSelection = false }.padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) { AppText(logic, modifier = Modifier.weight(1f)); if (uiState.bannerLogic == logic) Icon(Icons.Default.Check, contentDescription = null, tint = Color(0xFF333333)) } } } }, confirmButton = { TextButton(onClick = { showBannerLogicSelection = false }) { AppText("取消") } }) }
     if (showCategoryOrderDialog) CategoryOrderDialog(uiState, viewModel, onDismiss = { showCategoryOrderDialog = false })
 }
@@ -1137,7 +1134,7 @@ fun WebLoginView(onLoginSuccess: (String) -> Unit, onCancel: () -> Unit) {
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
-fun InternalVideoPlayer(url: String, title: String, cookie: String, series: MediaSeries, currentFile: QuarkFile, viewModel: VideoScraperViewModel, downloadThreads: Int, onBack: () -> Unit) {
+fun InternalVideoPlayer(url: String, title: String, cookie: String, series: MediaSeries, currentFile: QuarkFile, viewModel: VideoScraperViewModel, onBack: () -> Unit) {
     val context = LocalContext.current
 
     // 播放界面期间不弹备份提示；离开播放页时立即推送（此刻进度已定型）
@@ -1360,6 +1357,12 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
     var bufferedPosition by remember { mutableLongStateOf(0L) }
     var duration by remember { mutableLongStateOf(0L) }
     var resolution by remember { mutableStateOf("") }
+    // 预读线程档位：全自动。先用文件名猜一个（起播第一时间就要用），
+    // 等 ExoPlayer 报出真实画面高度后再按实际分辨率校正一次（不重起播，只换排产窗口）。
+    // resolveThreads 的第一个参数固定传 0：老 prefs 里的历史手值（如 6）不再参与计算。
+    var autoThreads by remember(currentFile.fid) {
+        mutableIntStateOf(io.legado.app.ui.main.video.proxy.VideoDownloadManager.resolveThreads(0, currentFile.name))
+    }
     var networkSpeed by remember { mutableStateOf("0 KB/s") }
     var showControls by remember { mutableStateOf(true) }
     var showUnlockIcon by remember { mutableStateOf(false) }
@@ -1845,7 +1848,7 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
             headers = headers,
             file = cacheFile,
             totalLength = totalLength,
-            downloadThreads = downloadThreads,
+            downloadThreads = autoThreads,
             refreshUrl = refreshUrl
         )
 
@@ -1877,9 +1880,10 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
         isPlaying = true
     }
 
-    // 线程数（预读窗口片数）设置改了要即时生效：只更新代理里登记的片数，不重新起播、不影响当前播放
-    LaunchedEffect(currentFile.fid, downloadThreads) {
-        proxyServer.updateVideoThreads(currentFile.fid, downloadThreads)
+    // 线程数（预读窗口片数）由分辨率自动决定，变化时即时生效：只更新代理里登记的片数，不重新起播
+    LaunchedEffect(currentFile.fid, autoThreads) {
+        proxyServer.updateVideoThreads(currentFile.fid, autoThreads)
+        android.util.Log.d("Proxy", "线程档 自动=$autoThreads file=${currentFile.name}")
     }
 
     // 换集：上一集的响度统计与增益作废，从 0dB 重新收敛（同集内拖进度不清，避免来回波动）
@@ -1973,7 +1977,15 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
                 for (group in tracks.groups) { if (group.type == androidx.media3.common.C.TRACK_TYPE_AUDIO) audioList.add(group); if (group.type == androidx.media3.common.C.TRACK_TYPE_TEXT) textList.add(group) }
                 audioTracks = audioList; textTracks = textList
             }
-            override fun onVideoSizeChanged(videoSize: VideoSize) { if (videoSize.width > 0 && videoSize.height > 0) resolution = "${videoSize.width}×${videoSize.height}" }
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (videoSize.width > 0 && videoSize.height > 0) resolution = "${videoSize.width}×${videoSize.height}"
+                // 真实分辨率出来了：按画面高度校正预读档位（文件名猜错的在这里兜住）
+                val t = io.legado.app.ui.main.video.proxy.VideoDownloadManager.threadsForHeight(videoSize.height)
+                if (videoSize.height > 0 && t != autoThreads) {
+                    android.util.Log.d("Proxy", "线程档 校正 h=${videoSize.height} ${autoThreads}->$t")
+                    autoThreads = t
+                }
+            }
             override fun onPlayerError(error: PlaybackException) {
                 android.util.Log.d(
                     "Video",

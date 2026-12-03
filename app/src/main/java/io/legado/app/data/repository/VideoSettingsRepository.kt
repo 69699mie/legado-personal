@@ -67,10 +67,6 @@ class VideoSettingsRepository(context: Context) {
         get() = prefs.getBoolean("auto_title_refresh", true)
         set(value) { prefs.edit().putBoolean("auto_title_refresh", value).apply() }
 
-    var proxyThreads: Int
-        get() = prefs.getInt("proxy_threads", 6)
-        set(value) { prefs.edit().putInt("proxy_threads", value).apply() }
-
     var scrapedCacheData: String
         get() = prefs.getString("scraped_cache_data", "") ?: ""
         set(value) { prefs.edit().putString("scraped_cache_data", value).apply() }

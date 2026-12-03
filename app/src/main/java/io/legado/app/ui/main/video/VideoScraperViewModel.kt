@@ -265,7 +265,6 @@ class VideoScraperViewModel(
                 selectedLibraryFids = fids,
                 excludedLibraryFids = excludedFids.toSet(),
                 isLibraryMode = true,
-                downloadThreads = videoSettingsRepository.proxyThreads,
                 bannerLogic = videoSettingsRepository.bannerLogic,
                 categoryOrder = videoSettingsRepository.categoryOrder,
                 autoIntroOutro = videoSettingsRepository.autoIntroOutroEnabled
@@ -1316,10 +1315,21 @@ class VideoScraperViewModel(
     fun saveSettings(cookie: String, tmdbKey: String, baseUrl: String) {
         val cleanCookie = cookie.replace("\n", "").replace("\r", "").trim()
         val cleanBaseUrl = baseUrl.removeSuffix("/").trim().ifBlank { "https://tmdbimg.quarkalist.xyz" }
+        val oldCookie = videoSettingsRepository.quarkCookie
+        val cookieChanged = cleanCookie != oldCookie
+        val keyChanged = tmdbKey != videoSettingsRepository.tmdbApiKey
+        val baseChanged = cleanBaseUrl != videoSettingsRepository.tmdbBaseUrl
         videoSettingsRepository.quarkCookie = cleanCookie
         videoSettingsRepository.tmdbApiKey = tmdbKey
         videoSettingsRepository.tmdbBaseUrl = cleanBaseUrl
         _uiState.update { it.copy(cookie = cleanCookie, tmdbApiKey = tmdbKey, tmdbBaseUrl = cleanBaseUrl) }
+        android.util.Log.d(
+            "SettingsSave",
+            "cookieChanged=$cookieChanged keyChanged=$keyChanged baseChanged=$baseChanged refresh=$cookieChanged"
+        )
+        // 只有 Cookie 真变了才需要重拉网盘列表 + 整库重扫；
+        // 只改 TMDB Key / 图片地址时仅落地字段，不发请求、不重扫。
+        if (!cookieChanged) return
         fetchQuarkFiles("0")
         hasLoadedLibrary = false
         loadLibraryVideos()
@@ -1333,11 +1343,6 @@ class VideoScraperViewModel(
     fun saveCategoryOrder(order: String) {
         videoSettingsRepository.categoryOrder = order
         _uiState.update { it.copy(categoryOrder = order) }
-    }
-
-    fun saveDownloadThreads(count: Int) {
-        videoSettingsRepository.proxyThreads = count
-        _uiState.update { it.copy(downloadThreads = count) }
     }
 
     fun loginWithCapturedCookie(capturedCookie: String) {
@@ -3405,7 +3410,6 @@ data class VideoUiState(
     val currentPlayFile: QuarkFile? = null,
     /** 正在换集、还没拿到直链的目标 fid；非空期间播放页禁止推进/写进度 */
     val pendingPlayFid: String? = null,
-    val downloadThreads: Int = 6,
     val isDirectPlay: Boolean = false,
     val bannerLogic: String = "智能推荐",
     val categoryOrder: String = "最近观看,剧集,电影,动漫,综艺",
