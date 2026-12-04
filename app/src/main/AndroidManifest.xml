@@ -85,7 +85,7 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity-alias>
-        <activity-alias android:name=".ui.main.Launcher4" android:enabled="false" android:exported="true" android:icon="@mipmap/launcher4" android:targetActivity=".ui.main.MainActivity">
+        <activity-alias android:name=".ui.main.Launcher4" android:enabled="true" android:exported="true" android:icon="@mipmap/launcher4" android:targetActivity=".ui.main.MainActivity">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -116,8 +116,6 @@
             android:screenOrientation="portrait"
             android:exported="true">
             <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
                 <action android:name="com.samsung.android.support.REMOTE_ACTION" />
             </intent-filter>
             <meta-data android:name="com.samsung.android.support.REMOTE_ACTION" android:resource="@xml/spen_remote_actions" />

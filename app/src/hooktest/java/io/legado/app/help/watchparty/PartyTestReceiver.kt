@@ -217,33 +217,32 @@ object PartyTestCommands {
                     "introSeasonClear title=$title season=$season which=${if (clearIntro) "intro" else "outro"} cleared=$n"
                 }
 
-                // 片头片尾存储的探针：dump / clear / set
+                // 片头片尾存储的探针（季级）：dump / set / clear
                 "intro" -> {
                     val repo = org.koin.core.context.GlobalContext.get()
                         .get<io.legado.app.data.repository.VideoSettingsRepository>()
-                    val fid = intent.getStringExtra("fid").orEmpty()
-                    if (fid.isBlank()) "intro fid=missing" else when (val op = intent.getStringExtra("op")) {
+                    val title = intent.getStringExtra("title").orEmpty()
+                    val season = intent.getStringExtra("season")?.toIntOrNull() ?: 1
+                    if (title.isBlank()) "intro title=missing" else when (val op = intent.getStringExtra("op")) {
                         null, "dump" -> {
-                            val v = io.legado.app.help.video.introoutro.EpisodeIntroOutroStore.read(repo, fid)
-                            if (v == null) "intro fid=$fid none"
-                            else "intro fid=$fid introEnd=${v.introEndMs} outroStart=${v.outroStartMs} " +
-                                "src=${v.source} conf=${v.confidence}"
+                            val v = io.legado.app.help.video.introoutro.EpisodeIntroOutroStore.read(repo, title, season)
+                            if (v == null) "intro title=$title S$season none"
+                            else "intro title=$title S$season introEnd=${v.introEndMs} outroStart=${v.outroStartMs}"
+                        }
+                        "set" -> {
+                            val introMs = intent.getStringExtra("introMs")?.toLongOrNull() ?: 0L
+                            val outroMs = intent.getStringExtra("outroMs")?.toLongOrNull() ?: 0L
+                            io.legado.app.help.video.introoutro.EpisodeIntroOutroStore.write(
+                                repo, title, season, introMs, outroMs
+                            )
+                            "intro set title=$title S$season introEnd=$introMs outroStart=$outroMs"
                         }
                         "clear" -> {
-                            io.legado.app.help.video.introoutro.EpisodeIntroOutroStore.remove(repo, fid)
-                            val v = io.legado.app.help.video.introoutro.EpisodeIntroOutroStore.read(repo, fid)
-                            "intro clear fid=$fid now=${if (v == null) "none" else "introEnd=${v.introEndMs}"}"
+                            io.legado.app.help.video.introoutro.EpisodeIntroOutroStore.write(repo, title, season, 0L, 0L)
+                            "intro clear title=$title S$season"
                         }
                         else -> "intro bad op=$op"
                     }
-                }
-
-                // 音频特征库：测试用一次性清空（正式版靠版本号自愈，不需要这个）
-                "audio" -> {
-                    val op = intent.getStringExtra("op").orEmpty()
-                    if (op == "clear") {
-                        "audio clear 删除 ${io.legado.app.help.video.introoutro.EpisodeAudioStore.clearAll()} 个文件"
-                    } else "audio bad op=$op"
                 }
 
                 else -> "unknown cmd=$cmd"

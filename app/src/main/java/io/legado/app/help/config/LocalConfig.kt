@@ -84,6 +84,13 @@ by appCtx.getSharedPreferences("local", Context.MODE_PRIVATE) {
             putBoolean("appLocaleMigrated", value)
         }
 
+    /** 长按图标里的「最后观看 / 朗读 / 书架」三个动态快捷方式是否已清掉（一次性） */
+    var dynamicShortcutsCleared: Boolean
+        get() = getBoolean("dynamicShortcutsCleared")
+        set(value) {
+            putBoolean("dynamicShortcutsCleared", value)
+        }
+
     val readHelpVersionIsLast: Boolean
         get() = isLastVersion(1, "readHelpVersion", "firstRead")
 

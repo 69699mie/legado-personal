@@ -6,6 +6,20 @@ import android.content.SharedPreferences
 class VideoSettingsRepository(context: Context) {
     private val prefs: SharedPreferences = context.getSharedPreferences("video_settings", Context.MODE_PRIVATE)
 
+    init {
+        // 2026-12：片头片尾收回手动唯一来源，自动识别整套下线。
+        // 升级后第一次启动一次性清空所有历史片头片尾（自动学到的结果 + 旧版按季存的秒数），
+        // 避免出现「界面没显示却在跳片头」的脏数据；清理只做一次，之后写入的都是手动值。
+        if (!prefs.getBoolean(KEY_INTRO_OUTRO_MANUAL_RESET, false)) {
+            prefs.edit()
+                .putString("intro_outro_data", "{}")
+                .putString("intro_outro_episode", "{}")
+                .putBoolean("auto_intro_outro", false)
+                .putBoolean(KEY_INTRO_OUTRO_MANUAL_RESET, true)
+                .commit()
+        }
+    }
+
     var quarkCookie: String
         get() = prefs.getString("quark_cookie", "") ?: ""
         set(value) { prefs.edit().putString("quark_cookie", value).apply() }
@@ -43,11 +57,6 @@ class VideoSettingsRepository(context: Context) {
     var introOutroEpisodeData: String
         get() = prefs.getString("intro_outro_episode", "{}") ?: "{}"
         set(value) { prefs.edit().putString("intro_outro_episode", value).apply() }
-
-    /** 自动识别片头片尾（默认开：边看边学，学会就自动跳片头；关掉后完全走手动设置）。 */
-    var autoIntroOutroEnabled: Boolean
-        get() = prefs.getBoolean("auto_intro_outro", true)
-        set(value) { prefs.edit().putBoolean("auto_intro_outro", value).apply() }
 
     /**
      * 响度匹配已定稿为「常开」，不再提供关档与微调：
@@ -105,4 +114,9 @@ class VideoSettingsRepository(context: Context) {
     var scrapeRetryData: String
         get() = prefs.getString("scrape_retry_data", "{}") ?: "{}"
         set(value) { prefs.edit().putString("scrape_retry_data", value).apply() }
+
+    companion object {
+        /** 一次性清空历史片头片尾的标记，清过就不再清，避免误删用户新设的值。 */
+        const val KEY_INTRO_OUTRO_MANUAL_RESET = "intro_outro_manual_reset_v1"
+    }
 }

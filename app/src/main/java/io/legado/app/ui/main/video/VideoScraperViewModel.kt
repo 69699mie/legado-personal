@@ -8,8 +8,6 @@ import androidx.lifecycle.viewModelScope
 import io.legado.app.data.dao.VideoScrapedDao
 import io.legado.app.data.entities.VideoScrapedEntity
 import io.legado.app.data.repository.VideoSettingsRepository
-import io.legado.app.help.video.introoutro.EpisodeAudioCapture
-import io.legado.app.help.video.introoutro.EpisodeAudioStore
 import io.legado.app.help.video.introoutro.EpisodeIntroOutro
 import io.legado.app.help.video.introoutro.EpisodeIntroOutroStore
 import io.legado.app.help.video.LibrarySyncPolicy
@@ -266,8 +264,7 @@ class VideoScraperViewModel(
                 excludedLibraryFids = excludedFids.toSet(),
                 isLibraryMode = true,
                 bannerLogic = videoSettingsRepository.bannerLogic,
-                categoryOrder = videoSettingsRepository.categoryOrder,
-                autoIntroOutro = videoSettingsRepository.autoIntroOutroEnabled
+                categoryOrder = videoSettingsRepository.categoryOrder
             )
         }
 
@@ -1029,12 +1026,10 @@ class VideoScraperViewModel(
             removeKeys.forEach { json.remove(it) }
             videoSettingsRepository.introOutroData = json.toString()
         }
-        // 集级片头片尾：fid 是主键，用 ep 字段（标题|S季|E集）反查，避免删剧后留脏数据
+        // 季级片头片尾：键是「标题|S季」，按标题前缀整体清掉，避免删剧后留脏数据
         runCatching {
-            EpisodeIntroOutroStore.purgeSeries(videoSettingsRepository, seriesTitle, fids)
+            EpisodeIntroOutroStore.purgeSeries(videoSettingsRepository, seriesTitle)
         }
-        // 学习特征：删剧时一并清掉，别让旧剧的音频窗口继续占空间
-        runCatching { EpisodeAudioStore.removeSeries(seriesTitle) }
         // 最近观看
         runCatching {
             val arr = JSONArray(videoSettingsRepository.recentWatchedVideos)
@@ -1682,8 +1677,7 @@ class VideoScraperViewModel(
                         scanFinishedAt = System.currentTimeMillis(),
                     )
                 }
-                // 影视库是“在用”的唯一权威来源：同步给学习特征清理器，删剧/改名后才能放心回收
-                runCatching { EpisodeAudioStore.updateActiveTitles(finalSeriesList.map { it.title }.toSet()) }
+                // 影视库是"在用"的唯一权威来源
                 
                 val syncMsg = when {
                     hiddenTitles.isNotEmpty() -> "已同步：" + hiddenTitles.size + " 部已从网盘删除" +
@@ -2662,14 +2656,12 @@ class VideoScraperViewModel(
         val updatedSeries = currentList.find { it.id == seriesId }
         if (updatedSeries == null) return
 
-        // 改名后旧标题的学习特征/片头片尾不能继续挂在那儿：立刻按旧标题清掉
+        // 改名后旧标题的片头片尾不能继续挂在那儿：立刻按旧标题清掉
         if (!oldTitle.isNullOrBlank() && oldTitle != updatedSeries.title) {
-            runCatching { EpisodeAudioStore.removeSeries(oldTitle) }
             runCatching {
                 EpisodeIntroOutroStore.purgeSeries(
                     videoSettingsRepository,
                     oldTitle,
-                    updatedSeries.videos.map { it.fid },
                 )
             }
         }
@@ -3205,30 +3197,15 @@ class VideoScraperViewModel(
         } catch (e: Exception) {}
     }
 
-    fun getIntroOutro(seriesTitle: String, season: Int): Pair<Int, Int> {
-        try {
-            val json = JSONObject(videoSettingsRepository.introOutroData)
-            val key = "${seriesTitle}_S$season"
-            if (json.has(key)) {
-                val obj = json.getJSONObject(key)
-                return Pair(obj.optInt("intro", 0), obj.optInt("outro", 0))
-            }
-        } catch (e: Exception) {}
-        return Pair(0, 0)
-    }
+    /**
+     * 读这一季的片头/片尾（绝对毫秒）。
+     * 规则：同一部剧同一季所有集共用一套；不同季、不同剧互不影响。
+     * 唯一来源是用户手动设置，没有别的回退。
+     */
+    fun getSeasonIntroOutro(seriesTitle: String, season: Int): EpisodeIntroOutro? =
+        EpisodeIntroOutroStore.read(videoSettingsRepository, seriesTitle, season)
 
-    fun setAutoIntroOutro(enabled: Boolean) {
-        videoSettingsRepository.autoIntroOutroEnabled = enabled
-        // 关开关先把正在看的这一集结算掉，避免把下一集的声音记到上一集头上
-        if (!enabled) runCatching { EpisodeAudioCapture.finish() }
-        _uiState.update { it.copy(autoIntroOutro = enabled) }
-    }
-
-    /** 读该集自己的片头/片尾（绝对毫秒）。没有集级记录返回 null，由调用方回退到季级设置。 */
-    fun getEpisodeIntroOutro(fid: String, episodeKey: String? = null): EpisodeIntroOutro? =
-        EpisodeIntroOutroStore.read(videoSettingsRepository, fid, episodeKey)
-
-    /** 长按清空：清当前剧当前季所有集的某一项，另一项保留，不跨季。 */
+    /** 长按清空：只清这一季的某一项，另一项保留，不跨季。 */
     fun clearSeasonIntroOutro(seriesTitle: String, season: Int, clearIntro: Boolean): Int =
         EpisodeIntroOutroStore.clearSeasonField(
             repo = videoSettingsRepository,
@@ -3237,32 +3214,19 @@ class VideoScraperViewModel(
             clearIntro = clearIntro,
         )
 
-    /** 删剧/改名时清掉这部剧的学习特征，避免旧标题/旧 fid 长期占空间。 */
-    fun purgeSeriesLearningCache(seriesTitle: String) {
-        runCatching { EpisodeAudioStore.removeSeries(seriesTitle) }
-    }
-
-    /** 写该集的片头/片尾（绝对毫秒）。两项都 <=0 时删除该集记录。 */
-    fun saveEpisodeIntroOutro(
-        fid: String,
-        episodeKey: String,
+    /** 写这一季的片头/片尾（绝对毫秒，手动设置）。两项都 <=0 时删除这一季的记录。 */
+    fun saveSeasonIntroOutro(
+        seriesTitle: String,
+        season: Int,
         introEndMs: Long,
         outroStartMs: Long,
-        source: String = EpisodeIntroOutroStore.SOURCE_MANUAL,
-        confidence: Double = 1.0,
-        introSource: String = source,
-        outroSource: String = source,
     ) {
         EpisodeIntroOutroStore.write(
             repo = videoSettingsRepository,
-            fid = fid,
-            episodeKey = episodeKey,
+            title = seriesTitle,
+            season = season,
             introEndMs = introEndMs,
             outroStartMs = outroStartMs,
-            source = source,
-            confidence = confidence,
-            introSource = introSource,
-            outroSource = outroSource,
         )
     }
 
@@ -3413,7 +3377,6 @@ data class VideoUiState(
     val isDirectPlay: Boolean = false,
     val bannerLogic: String = "智能推荐",
     val categoryOrder: String = "最近观看,剧集,电影,动漫,综艺",
-    val autoIntroOutro: Boolean = false,
     /** 本轮扫描进度：done/total 用于刷新按钮外圈圆环，label 是当前文件夹或剧名 */
     val scanDone: Int = 0,
     val scanTotal: Int = 0,

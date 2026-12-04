@@ -164,7 +164,6 @@ import androidx.media3.exoplayer.audio.AudioCapabilities
 import androidx.media3.exoplayer.audio.AudioRendererEventListener
 import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.audio.DefaultAudioSink
-import androidx.media3.exoplayer.audio.TeeAudioProcessor
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
 import androidx.media3.session.MediaSession
@@ -176,7 +175,6 @@ import io.legado.app.data.repository.VideoSettingsRepository
 import io.legado.app.help.video.AutoAdvancePolicy
 import io.legado.app.help.video.VideoCacheManager
 import io.legado.app.help.video.VideoSeasonTitle
-import io.legado.app.help.video.introoutro.EpisodeAudioCapture
 import io.legado.app.help.BackupToastGate
 import io.legado.app.help.storage.Backup
 import io.legado.app.help.watchparty.WatchPartyConfig
@@ -220,8 +218,6 @@ const val CONTROL_PREV = 1
 const val CONTROL_PLAY_PAUSE = 2
 const val CONTROL_NEXT = 3
 
-/** 自动识别的片头最晚只能结束在 5 分半（180s 起点 + 150s 上限），超过按脏数据丢弃 */
-private const val MAX_AUTO_INTRO_END_MS = 330_000L
 
 /** 播放进度落库间隔；不在播放中时靠暂停/退出/切集/播放结束/拖动松手补写 */
 private const val PROGRESS_SAVE_INTERVAL_MS = 10_000L
@@ -784,13 +780,6 @@ private fun SettingsDialog(uiState: VideoUiState, viewModel: VideoScraperViewMod
                 HorizontalDivider(modifier = Modifier.padding(vertical = 12.dp))
                 Row(modifier = Modifier.fillMaxWidth().clickable { showBannerLogicSelection = true }.padding(vertical = 8.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) { AppText("首页轮播海报显示逻辑", color = Color.Black); Row(verticalAlignment = Alignment.CenterVertically) { AppText(uiState.bannerLogic, color = Color.Gray); Icon(Icons.Default.KeyboardArrowRight, null, tint = Color.Gray) } }
                 Row(modifier = Modifier.fillMaxWidth().clickable { showCategoryOrderDialog = true }.padding(vertical = 8.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) { AppText("分类排序", color = Color.Black); Row(verticalAlignment = Alignment.CenterVertically) { Icon(Icons.Default.KeyboardArrowRight, null, tint = Color.Gray) } }
-                Row(modifier = Modifier.fillMaxWidth().clickable { viewModel.setAutoIntroOutro(!uiState.autoIntroOutro) }.padding(vertical = 8.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        AppText("自动识别片头片尾", color = Color.Black)
-                        AppText("每集单独认，要播过这一集才认得出来；关掉就完全按手动", fontSize = 12.sp, color = Color.Gray)
-                    }
-                    AppText(if (uiState.autoIntroOutro) "开" else "关", color = Color.Gray)
-                }
                 HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
                 if (onPartyClick != null) {
                     Row(modifier = Modifier.fillMaxWidth().clickable { onPartyClick() }.padding(vertical = 8.dp), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
@@ -1391,10 +1380,6 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
     val episodeNumber = remember(currentFile.name, currentFile.parsedInfo) {
         viewModel.extractEpisodeNumber(currentFile.name, currentFile.parsedInfo?.episode).takeIf { it > 0 }
     }
-    // 集级记录用 fid 做主键；ep 字段只用于“删剧/同步”时反查
-    val episodeKey = remember(latestSeries.title, season, episodeNumber, currentFile.fid) {
-        "${latestSeries.title}|S$season|E${episodeNumber ?: 0}|${currentFile.fid}"
-    }
     // 每集起播时清一次代理缓存：只留当前这一集，之前看过的全删（用户 2026-11-30 定稿）
     // 稍等一下再删，让上一集的播放器/代理先把文件释放掉，避免删正在读的文件
     LaunchedEffect(currentFile.fid) {
@@ -1406,61 +1391,41 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
             )
         }
     }
-    var introEndMs by remember(currentFile.fid) { mutableLongStateOf(0L) }
-    var outroStartMs by remember(currentFile.fid) { mutableLongStateOf(0L) }
-    // 两个字段各自的来源（manual/auto），手动设过的那一项自动永远不覆盖
-    var introSrc by remember(currentFile.fid) { mutableStateOf("") }
-    var outroSrc by remember(currentFile.fid) { mutableStateOf("") }
-    fun reloadIntroOutro() {
-        val episode = viewModel.getEpisodeIntroOutro(currentFile.fid, episodeKey)
-        // 优先级：本集手动 > 本集自动(够稳) > 旧的季级手动 > 不跳。逐字段判断，互不牵连
-        var pickedIntro = 0L
-        var pickedOutro = 0L
-        var pickedIntroSrc = ""
-        var pickedOutroSrc = ""
-        if (episode != null) {
-            val introOk = episode.introEndMs > 0L &&
-                (episode.introSource == "manual" ||
-                    (episode.confidence >= 0.5 && episode.introEndMs <= MAX_AUTO_INTRO_END_MS)) &&
-                (duration <= 0L || episode.introEndMs <= duration - 30_000L)
-            if (introOk) {
-                pickedIntro = episode.introEndMs; pickedIntroSrc = episode.introSource
-            }
-            val outroOk = episode.outroStartMs > 0L &&
-                (episode.outroSource == "manual" || episode.confidence >= 0.5) &&
-                (duration <= 0L || episode.outroStartMs < duration)
-            if (outroOk) {
-                pickedOutro = episode.outroStartMs; pickedOutroSrc = episode.outroSource
-            }
-        }
-        val seasonPair = viewModel.getIntroOutro(latestSeries.title, season)
-        if (pickedIntro <= 0L && seasonPair.first > 0) {
-            val candidate = seasonPair.first * 1000L
-            if (duration <= 0L || candidate <= duration - 30_000L) {
-                pickedIntro = candidate
-                pickedIntroSrc = "manual"
-            }
-        }
-        if (pickedOutro <= 0L && seasonPair.second > 0 && duration > 0L) {
-            val candidate = (duration - seasonPair.second * 1000L).coerceAtLeast(0L)
-            if (candidate < duration) {
-                pickedOutro = candidate
-                pickedOutroSrc = "manual"
-            }
-        }
-        introEndMs = pickedIntro
-        outroStartMs = pickedOutro
-        introSrc = pickedIntroSrc
-        outroSrc = pickedOutroSrc
-    }
-    LaunchedEffect(currentFile.fid, latestSeries.title, season) { reloadIntroOutro() }
-    LaunchedEffect(duration, currentFile.fid) { if (duration > 0L) reloadIntroOutro() }
-    // 自动片头片尾：只在开关打开时采集；切集时先把上一集结算掉
-    LaunchedEffect(currentFile.fid) {
-        EpisodeAudioCapture.begin(currentFile.fid, latestSeries.title, season, episodeNumber ?: 0)
-    }
+    // 片头/片尾状态对象「一生只建一次」，绝不随换集替换。
+    // 播放器监听器和 1 秒轮询都是长生命周期协程，它们在第一次组合时就捕获了当时的 State 引用；
+    // 以前这里写成 remember(currentFile.fid)，换集后拿到的是新对象，长生命周期读者却还在读旧对象——
+    // 于是出现「界面没显示片头却在跳片头」「刚设了片尾却不跳」这类三处读不同值的怪事。
+    // 现在改用稳定对象 + 换集时显式重置，读的地方永远读同一份。
+    val introEndMsState = remember { mutableLongStateOf(0L) }
+    val outroStartMsState = remember { mutableLongStateOf(0L) }
+    var introEndMs by introEndMsState
+    var outroStartMs by outroStartMsState
+    val introSkipDoneForState = remember { mutableStateOf<String?>(null) }
+    var introSkipDoneFor by introSkipDoneForState
 
-    var hasAutoSkippedIntro by remember { mutableStateOf(false) }
+    fun reloadIntroOutro() {
+        // 唯一来源：这一季的手动设置，同一部剧同一季所有集共用一套，不同季/不同剧互不影响。
+        // 没有记录就是 0（不跳），不再有自动识别/旧季级秒数之类的第二来源。
+        val seasonRule = viewModel.getSeasonIntroOutro(latestSeries.title, season)
+        introEndMs = seasonRule?.introEndMs ?: 0L
+        outroStartMs = seasonRule?.outroStartMs ?: 0L
+        if (io.legado.app.BuildConfig.TEST_HOOKS) {
+            android.util.Log.d(
+                "VDiag",
+                "introOutro reload title=${latestSeries.title} S$season fid=${currentFile.fid.take(8)} " +
+                    "intro=$introEndMs outro=$outroStartMs dur=$duration"
+            )
+        }
+    }
+    LaunchedEffect(currentFile.fid, latestSeries.title, season) {
+        // 换集先归零，别让上一集的值在新集起播前短暂生效
+        introEndMs = 0L
+        outroStartMs = 0L
+        introSkipDoneFor = null
+        reloadIntroOutro()
+    }
+    LaunchedEffect(duration, currentFile.fid) { if (duration > 0L) reloadIntroOutro() }
+
     // 自动跳集的三块状态都按「集」记，不按直链记：
     // loadedFid = 播放器真正装载的集；advancedFid = 已经为哪一集推进过；warnedFid = 已经为哪一集弹过片尾提示
     var loadedFid by remember { mutableStateOf<String?>(null) }
@@ -1502,7 +1467,6 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
     val exoPlayer = remember {
         val renderersFactory = buildVideoRenderersFactory(
             context,
-            videoSettingsRepository.autoIntroOutroEnabled,
             loudnessProcessor
         )
 
@@ -1776,7 +1740,7 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
 
     LaunchedEffect(url, currentFile.fid) {
         currentPosition = 0L; duration = 0L; bufferedPosition = 0L
-        hasRestoredProgress = false; hasAutoSkippedIntro = false
+        hasRestoredProgress = false; introSkipDoneFor = null
         // 切集前先把「旧集自己的位置」写正（用 loadedFid，而不是界面上已经换成的新集）
         loadedFid?.let { saveProgressPoint(it, exoPlayer.currentPosition) }
         // 再清归属：下面 stop() 会触发 onPlayWhenReadyChanged(false)，
@@ -1926,7 +1890,6 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
                 }
                 if (state == Player.STATE_READY) {
                     duration = exoPlayer.duration.coerceAtLeast(0L)
-                    EpisodeAudioCapture.setDuration(duration)
                     // 能播了就把网络重试计数清零，并收掉顶部那条“网络异常”小提示
                     autoRetry = 0
                     netRetryTip = false
@@ -1944,11 +1907,20 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
                             }
                         }
                     }
-                    // 一起看房间里一律不自动跳片头：两端标记不一致会把位置同步来回拽
-                    if (introEndMs > 0 && !hasAutoSkippedIntro && !partyState.active &&
-                        exoPlayer.currentPosition < introEndMs
+                    // 一起看房间里一律不自动跳片头：两端标记不一致会把位置同步来回拽。
+                    // 只在「本集还没跳过」时跳一次，按 fid 记，换集自然重置。
+                    val readyPos = exoPlayer.currentPosition
+                    val fidNow = currentFileState.value?.fid
+                    if (introEndMs > 0 && fidNow != null && introSkipDoneFor != fidNow &&
+                        !partyState.active && duration > 0L && introEndMs < duration && readyPos < introEndMs
                     ) {
-                        exoPlayer.seekTo(introEndMs); currentPosition = introEndMs; hasAutoSkippedIntro = true
+                        if (io.legado.app.BuildConfig.TEST_HOOKS) {
+                            android.util.Log.d(
+                                "VDiag",
+                                "introSkip fid=${fidNow.take(8)} pos=$readyPos to=$introEndMs dur=$duration"
+                            )
+                        }
+                        exoPlayer.seekTo(introEndMs); currentPosition = introEndMs; introSkipDoneFor = fidNow
                     }
                     // 一起看（加入端）：被动卡顿（缓冲空了/网速抖动）恢复后立刻对齐一次，
                     // 不等下一次 10 秒心跳，否则会一直差十几秒
@@ -2035,8 +2007,6 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
             currentFileState.value?.let { f ->
                 runCatching { saveProgressPoint(f.fid, exoPlayer.currentPosition) }
             }
-            // 先结算这一集的音频特征，再放掉解码器
-            EpisodeAudioCapture.finish()
             // 退出播放页也把代理缓存收敛到「刚看的这一集」：切集时清过一轮，
             // 这里再兜一次，避免异常退出/直接返回留下上一集的旧文件。保留当前集，
             // 下次点开还能直接续播（不再需要重新拉分片）。
@@ -2083,11 +2053,11 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
     }
 
     // 这个循环不跟 isPlaying 走：起播落在片尾/暂停时界面认为“没在播”，
-    // 以前会把位置同步一起停掉，导致音频帧被记到错误的时间上（片头学到离谱的值）。
+    // 以前会把位置同步一起停掉。位置、片头片尾状态都用「一生只建一次」的稳定对象，
+    // 长生命周期协程才能一直读到当前集的值（换集不换对象，换集时显式重置）。
     LaunchedEffect(Unit) {
         while (true) {
             if (!isDraggingSeekBar) { currentPosition = exoPlayer.currentPosition; bufferedPosition = exoPlayer.bufferedPosition }
-            EpisodeAudioCapture.onPosition(exoPlayer.currentPosition)
 
             // 用户把进度退回到片尾提示点之前（二刷/拖回去），这一集允许重新推进一次
             if (AutoAdvancePolicy.shouldResetAdvanced(advancedFid, loadedFid, currentPosition, outroStartMs)) {
@@ -2845,22 +2815,33 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
                             ))
                             Row(modifier = Modifier.weight(1f), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
                                 if (isLandscape) AppText(text = if (introEndMs > 0) formatIntroOutro((introEndMs / 1000L).toInt()) else "片头", color = Color.White, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp).combinedClickable(
-                                    onClick = { if (currentPosition > 0L) { introEndMs = currentPosition; introSrc = "manual"; viewModel.saveEpisodeIntroOutro(currentFile.fid, episodeKey, introEndMs, outroStartMs, introSource = "manual", outroSource = if (outroStartMs > 0L) outroSrc.ifBlank { "auto" } else "auto") } },
+                                    onClick = {
+                                        if (currentPosition > 0L) {
+                                            introEndMs = currentPosition
+                                            viewModel.saveSeasonIntroOutro(latestSeries.title, season, introEndMs, outroStartMs)
+                                        }
+                                    },
                                     onLongClick = {
-                                        // 清空只清「当前剧当前季」的片头，片尾原样保留；不写 manual 0
+                                        // 清空只清「当前剧当前季」的片头，片尾原样保留
                                         viewModel.clearSeasonIntroOutro(latestSeries.title, season, clearIntro = true)
-                                        introEndMs = 0L; introSrc = ""
+                                        introEndMs = 0L
                                     }
                                 ))
                                 IconButton(onClick = { val videos = sortedVideos; val idx = videos.indexOfFirst { it.fid == currentFile.fid }; if (idx > 0) viewModel.playVideo(context, latestSeries, videos[idx - 1]) }, modifier = Modifier.size(36.dp)) { Icon(Icons.Default.SkipPrevious, null, tint = Color.White, modifier = Modifier.size(24.dp)) }
                                 IconButton(onClick = { togglePlayPause(); pushLocalAction() }, modifier = Modifier.size(40.dp)) { Icon(if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow, null, tint = Color.White, modifier = Modifier.size(28.dp)) }
                                 IconButton(onClick = { val videos = sortedVideos; val idx = videos.indexOfFirst { it.fid == currentFile.fid }; if (idx != -1 && idx < videos.size - 1) viewModel.playVideo(context, latestSeries, videos[idx + 1]) }, modifier = Modifier.size(36.dp)) { Icon(Icons.Default.SkipNext, null, tint = Color.White, modifier = Modifier.size(24.dp)) }
                                 if (isLandscape) AppText(text = if (outroStartMs > 0 && duration > outroStartMs) formatIntroOutro(((duration - outroStartMs) / 1000L).toInt()) else "片尾", color = Color.White, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp).combinedClickable(
-                                    onClick = { if (duration > 0 && currentPosition in 1 until duration) { outroStartMs = currentPosition; outroSrc = "manual"; viewModel.saveEpisodeIntroOutro(currentFile.fid, episodeKey, introEndMs, outroStartMs, introSource = if (introEndMs > 0L) introSrc.ifBlank { "auto" } else "auto", outroSource = "manual"); warnedFid = null } },
+                                    onClick = {
+                                        if (duration > 0 && currentPosition in 1 until duration) {
+                                            outroStartMs = currentPosition
+                                            viewModel.saveSeasonIntroOutro(latestSeries.title, season, introEndMs, outroStartMs)
+                                            warnedFid = null
+                                        }
+                                    },
                                     onLongClick = {
                                         // 清空只清「当前剧当前季」的片尾，片头原样保留
                                         viewModel.clearSeasonIntroOutro(latestSeries.title, season, clearIntro = false)
-                                        outroStartMs = 0L; outroSrc = ""; warnedFid = null
+                                        outroStartMs = 0L; warnedFid = null
                                     }
                                 ))
                             }
@@ -3215,7 +3196,6 @@ private fun hasCompressedAudioDecoder(): Boolean = try {
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 private fun buildVideoRenderersFactory(
     context: Context,
-    enableAudioTap: Boolean,
     loudnessProcessor: LoudnessGainProcessor
 ): DefaultRenderersFactory {
     // 声道上限按「这台设备最终能出几个声道」定，而不是 AudioCapabilities 宣称的能力：
@@ -3246,11 +3226,8 @@ private fun buildVideoRenderersFactory(
             enableFloatOutput: Boolean,
             enableAudioTrackPlaybackParams: Boolean
         ): AudioSink {
-            // 采集器放在降混之后：拿到的就是最终 2.0 PCM，片头片尾比对只需要声道一致的信号
-            val audioTap = if (enableAudioTap) TeeAudioProcessor(EpisodeAudioCapture) else null
-            // 顺序很重要：降混 → 声纹采集（必须是原始电平，片头片尾识别不受增益影响）
-            // → 响度匹配（阶段二：自适应 LUFS + 软限幅）
-            val processors = listOfNotNull(downmixProcessor, audioTap, loudnessProcessor)
+            // 音频链只剩：降混 → 响度匹配（阶段二：自适应 LUFS + 软限幅）
+            val processors = listOfNotNull(downmixProcessor, loudnessProcessor)
             return DefaultAudioSink.Builder(context)
                 .setAudioCapabilities(AudioCapabilities(intArrayOf(C.ENCODING_PCM_16BIT), outputChannels))
                 .apply { if (processors.isNotEmpty()) setAudioProcessors(processors.toTypedArray()) }

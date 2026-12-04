@@ -13,6 +13,7 @@ import com.google.gson.Gson
 import io.legado.app.api.controller.BookController
 import io.legado.app.api.controller.BookSourceController
 import io.legado.app.api.controller.RssSourceController
+import io.legado.app.help.config.LocalConfig
 import kotlinx.coroutines.runBlocking
 
 /**
@@ -52,7 +53,15 @@ class ReaderProvider : ContentProvider() {
 
     override fun onCreate(): Boolean {
         context?.let { context ->
-            ShortCuts.buildShortCuts(context)
+            // 不再注册「最后观看 / 朗读 / 书架」动态快捷方式，
+            // 并对老版本已经推送到桌面的三项做一次性清理。
+            if (!LocalConfig.dynamicShortcutsCleared) {
+                LocalConfig.dynamicShortcutsCleared = true
+                runCatching {
+                    androidx.core.content.pm.ShortcutManagerCompat
+                        .removeAllDynamicShortcuts(context)
+                }
+            }
         }
         return false
     }

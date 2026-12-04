@@ -98,9 +98,6 @@
     <string name="offline_cache_t">離線快取</string>
     <string name="offline_cache_s">快取選擇的章節到本機</string>
     <string name="change_origin">換源</string>
-    <string name="about_description">
-        \u3000\u3000這是一款使用Kotlin全新開發的開源的閱讀軟體，歡迎您的加入。
-    </string>
     <string name="app_share_description">
         閱讀3.0下載網址：\nhttps://github.com/gedoor/legado/releases
     </string>
@@ -3039,3 +3036,4 @@
     <string name="cast_bubble_menu">設定氣泡</string>
     <string name="cast_bubble_clear">不設氣泡</string>
 </resources>
+
