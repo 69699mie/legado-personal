@@ -14,26 +14,26 @@ import kotlin.math.tan
 import kotlin.math.tanh
 
 /**
- * 音量增强（阶段二：自适应响度匹配）+ 无状态软限幅。
+ * 音量增强（阶段二：自适应响度匹配）+ 无状态软压缩/软限幅。
  *
  * 背景（实测结论）：本机片源整体响度只有 -19~-21 LUFS、真峰 -5.6 dBFS，而主流播放器
  * （夸克等）把内容归一化到 -16 LUFS 左右再输出，所以同一系统音量下听感小 4~6 dB。
- * 用户验收：本片源 +4dB（= -16 LUFS）与夸克听感一致，抖音约 -14 LUFS。
+ * 用户验收：本片源 +4dB（= -16 LUFS）与夸克听感一致，抖音约 -13~-14 LUFS。
  *
  * 做法：不猜固定增益，而是按 ITU-R BS.1770-4 的方法实时量出这一集的响度（LUFS），
- * 再补到目标值：补 = clamp(目标 - 实测, 0, +8) dB，再叠一层峰值护栏。
+ * 再补到目标值：补 = clamp(目标 - 实测, 0, +12) dB，再叠一层峰值护栏。
  *
  * 三条硬约束（用户明确要求）：
- *  1. 下限锁 0：本来就够响的片源一个字节都不动（增益为 1.0 时走逐字节直通，连软限幅都不参与）；
- *  2. 峰值护栏：放大后采样峰不许越过 -1.0 dBFS（给后面的 Dolby/系统音效留 1dB），
- *     宁可少补也不破音；
+ *  1. 下限锁 0：本来就够响的片源一个字节都不动（增益为 1.0 时走逐字节直通，连软压缩都不参与）；
+ *  2. 峰值安全：放大后由 -6dBFS 拐点的 tanh 软压缩兜底，输出永远不会越过 -1.5 dBFS
+ *     （把真峰 0.55dB 的过采样低估垫进去，落在 ≤-1 dBTP 之内），代价是响的尖峰被压掉最多约 4dB；
  *  3. 不许跳变：改档位 200ms 斜坡，运行中每 100ms 最多动 0.1~0.2dB。
  *
- * 目标值：智适应 -15 LUFS（抖音 -14 与夸克 -16 取中），再叠加用户微调 -3~+3 dB。
+ * 目标值：智适应 -12.0 LUFS（对齐抖音实测 -12.2），再叠加用户微调 -3~+3 dB。
  *
  * 为什么不用前视限幅器：那需要延时线 + 状态机，flush/seek/换集都要复位，
- * 一旦出错就是爆音或吞音。这里用「无记忆软限幅」——低于 knee 的采样一个字节都不动，
- * 只有真要削顶的部分才压，天然无延迟、无状态、关掉即完全直通。
+ * 一旦出错就是爆音或吞音。这里用「无记忆软压缩」——低于 knee 的采样一个字节都不动，
+ * 只有真要越顶的部分才压，天然无延迟、无状态、关掉即完全直通。
  */
 @androidx.annotation.OptIn(markerClass = [UnstableApi::class])
 class LoudnessGainProcessor : BaseAudioProcessor() {
@@ -418,8 +418,9 @@ class LoudnessGainProcessor : BaseAudioProcessor() {
         if (lufs <= ABS_GATE_LUFS) return
 
         var want = (targetLufs() - lufs).coerceIn(0.0, MAX_BOOST_DB)
-        // 峰值护栏：放大后不许越过 -1.0 dBFS，宁可少补也不破音
-        val peakCap = (PEAK_GUARD_DB - peakHoldDb).coerceAtLeast(0.0)
+        // 峰值护栏（配合 -6dBFS 软压缩）：允许峰值被推过满刻度 PEAK_OVERSHOOT_DB，多出来的由 tanh 压掉。
+        // 硬性事实：软压缩的输出永远不会超过 CEILING(-1.5 dBFS)，所以这里只管“别把峰值压得太狠”。
+        val peakCap = (PEAK_OVERSHOOT_DB - peakHoldDb).coerceAtLeast(0.0)
         if (want > peakCap) want = peakCap
 
         if (forceApply) {
@@ -428,10 +429,12 @@ class LoudnessGainProcessor : BaseAudioProcessor() {
             pendingDb = want
         } else {
             if (abs(want - pendingDb) > DEAD_BAND_DB) pendingDb = want
-            val step = if (totalBlocks < FAST_SETTLE_BLOCKS) FAST_RATE_DB_PER_BLOCK else RATE_DB_PER_BLOCK
+            val fast = totalBlocks < FAST_SETTLE_BLOCKS
+            val rise = if (fast) FAST_RISE_DB_PER_BLOCK else RISE_DB_PER_BLOCK
+            val fall = if (fast) FAST_FALL_DB_PER_BLOCK else FALL_DB_PER_BLOCK
             appliedDb = when {
-                pendingDb - appliedDb > step -> appliedDb + step
-                appliedDb - pendingDb > step -> appliedDb - step
+                pendingDb - appliedDb > rise -> appliedDb + rise
+                appliedDb - pendingDb > fall -> appliedDb - fall
                 else -> pendingDb
             }
         }
@@ -504,37 +507,71 @@ class LoudnessGainProcessor : BaseAudioProcessor() {
         /** 斜坡时长：改档位时 200ms 过渡 */
         private const val RAMP_MS = 200
 
-        /** -1.5 dBFS：软限幅拐点，低于此值一个采样都不改 */
-        private const val KNEE = 0.841f
+        /**
+         * -6 dBFS（0.501）：软压缩拐点。原来定在 -1.5 dBFS，只削最顶上那一点点，
+         * 导致增益被峰值死锁在 +4~5dB（片源真峰 -5.6 dBFS，护栏 -1.0）。把拐点前移到 -6 dBFS 后，
+         * 响的那一小段先被 tanh 平滑压住，腾出 3~4dB 余量给静的音轨用，听感更接近抖音。
+         */
+        private const val KNEE = 0.501f
 
-        /** -1.0 dBFS：软限幅上限（满刻度比例 0.891），给后面 Dolby/系统音效留 1dB 余量 */
-        private const val CEILING = 0.891f
+        /**
+         * -1.5 dBFS：软压缩上限（满刻度比例 0.841）。
+         * 这里限的是「采样峰」，而 BS.1770 真峰要 4 倍过采样估，48k 下最坏低估约 0.55dB
+         * （EBU Tech 3343 据此把制作上限定在 -1 dBTP）。取 -1.5 就是把这 0.55dB 低估垫进去：
+         * 采样峰 -1.5 dBFS → 真峰最坏约 -0.95 dBTP，仍落在 GY/T 377-2023 的 ≤-1 dBTP 之内。
+         * 代价只是整体低 0.5dB（小于人耳约 1dB 的可闻阈值），换来蓝牙 AAC/系统音效叠加时也不破音。
+         */
+        private const val CEILING = 0.841f
 
-        /** 峰值护栏：放大后的采样峰不许超过 -1.0 dBFS */
-        private const val PEAK_GUARD_DB = -1.0
+        /**
+         * 峰值超推上限：允许把「样本峰」推到满刻度以上 3dB，由上面的软压缩吃掉。
+         * 对应“峰值被压掉最多约 4dB”，是听感失真与响度之间的折中；超过就会像廉价电视一样发闷。
+         * 原来的 -1.0 是“峰值一个字节都不许越过”，已不再适用。
+         */
+        private const val PEAK_OVERSHOOT_DB = 3.0
 
         /** 16bit PCM 满刻度，用来在归一化域和采样值域之间换算 */
         private const val FULL_SCALE = 32767f
         private const val FULL_SCALE_D = 32767.0
 
-        /** 目标响度：抖音(-14)与夸克(-16)取中；微调在此基础上 ±3dB */
-        private const val TARGET_LUFS = -15.0
+        /**
+         * 目标响度：-12.0 LUFS，对齐抖音实测约 -12.2（短视频平台普遍 -16~-12）。
+         * 不取国标 -15：那是"节目之间不忽大忽小"的统一线，按它做会明显比别的 App 轻。
+         * 也不再往上：峰值天花板固定在 -1.5dBFS，目标每抬 1dB，爆炸段就多被压 1dB。
+         */
+        private const val TARGET_LUFS = -12.0
 
-        /** 最多补 8dB：再高就该怀疑片源了，硬推只会破音 */
-        private const val MAX_BOOST_DB = 8.0
+        /** 最多补 12dB（软压缩腾出了峰值余量，静音片源才有机会补到目标） */
+        private const val MAX_BOOST_DB = 12.0
 
         /** 至少攒满 5 秒数据才动手，避免开头几句话误判 */
         private const val MIN_BLOCKS = 50
 
-        /** 前 10 秒允许 2dB/s 快速落位，之后 1dB/s 慢速微调，避免可闻的忽大忽小 */
+        /**
+         * 回升速度：1.5 dB/s（0.15dB/100ms）。
+         * 必须比下降慢——「快降慢升」是压缩器的通行做法（快起音、可控释音），
+         * 升降同速会在连串爆点片源上产生 0.5~1Hz 的「呼哧」式音量摇摆。
+         */
+        private const val RISE_DB_PER_BLOCK = 0.15
+
+        /** 下降速度：3 dB/s（0.3dB/100ms）。爆点一来立刻让位，避免瞬态被 tanh 硬啃 */
+        private const val FALL_DB_PER_BLOCK = 0.3
+
+        /** 前 10 秒允许 3dB/s 快速落位（上升），之后回到 1.5dB/s 慢速微调 */
         private const val FAST_SETTLE_BLOCKS = 100
-        private const val RATE_DB_PER_BLOCK = 0.1
-        private const val FAST_RATE_DB_PER_BLOCK = 0.2
+        private const val FAST_RISE_DB_PER_BLOCK = 0.3
+
+        /** 前 10 秒可 6dB/s 让位（下降），之后 3dB/s */
+        private const val FAST_FALL_DB_PER_BLOCK = 0.6
         private const val DEAD_BAND_DB = 0.5
         private const val GAIN_EPS_DB = 0.05
 
-        /** 峰值保持的回落速度：每 100ms 降 0.05dB（=0.5dB/s） */
-        private const val PEAK_DECAY_DB = 0.05
+        /**
+         * 峰值保持的回落速度：每 100ms 降 0.2dB（=2dB/s）。
+         * 原来 0.5dB/s 太慢，一记爆炸把增益锁下去要十几秒才恢复，后面的对白也跟着发闷；
+         * 提到 2dB/s 后约 1~2 秒回到位。再快（3dB/s）会让连串爆点的片源反复抖增益，所以不取。
+         */
+        private const val PEAK_DECAY_DB = 0.2
 
         /** 绝对门限与分箱 */
         private const val ABS_GATE_LUFS = -70.0

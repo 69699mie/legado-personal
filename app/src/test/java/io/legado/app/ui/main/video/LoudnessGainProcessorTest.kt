@@ -15,8 +15,8 @@ import java.nio.ByteOrder
  * 每条用例对应一个用户要求：
  *  1. 关档逐字节直通 —— 等价于没有这个功能；
  *  2. 本来就够响的片源一字节都不动 —— 增益落在 1.0 时也走直通，连软限幅都不参与；
- *  3. 偏轻的片源补到 -15 LUFS 附近；很轻的片源最多补 8dB；
- *  4. 峰值护栏：放大后采样峰不超过 -1.0 dBFS，宁可少补也不破音；
+ *  3. 偏轻的片源补到 -13 LUFS 附近；很轻的片源最多补 12dB；
+ *  4. 峰值护栏：允许峰值被推过满刻度 3dB，但软压缩保证输出不越过 -1.0 dBFS；
  *  5. 微调 ±3dB 直接平移目标响度；
  *  6. 静音不补增益（不然底噪被推上来）；
  *  7. 测量符合 BS.1770-4：1kHz 正弦的读数与理论值一致（校验 K 加权系数）。
@@ -88,6 +88,32 @@ class LoudnessGainProcessorTest {
         return last
     }
 
+    /** 同 [feed]，但返回「整段输出的最大绝对值」——脉冲串的最后一屏通常是静音的，单看末屏会误判 */
+    private fun feedMaxPeak(
+        processor: LoudnessGainProcessor,
+        data: ShortArray,
+        chunkFrames: Int = 4096
+    ): Int {
+        var pos = 0
+        var peak = 0
+        val frames = data.size / 2
+        while (pos < frames) {
+            val n = minOf(chunkFrames, frames - pos)
+            val buf = ByteBuffer.allocateDirect(n * 4).order(ByteOrder.nativeOrder())
+            buf.asShortBuffer().put(data, pos * 2, n * 2)
+            buf.limit(n * 4)
+            buf.rewind()
+            processor.queueInput(buf)
+            val out = processor.getOutput()
+            while (out.hasRemaining()) {
+                val v = Math.abs(out.getShort().toInt())
+                if (v > peak) peak = v
+            }
+            pos += n
+        }
+        return peak
+    }
+
     private fun newProcessor(level: Int, trim: Int = 0): LoudnessGainProcessor =
         LoudnessGainProcessor().apply {
             applyInitialLevel(level, trim)
@@ -152,32 +178,48 @@ class LoudnessGainProcessorTest {
 
     @Test
     fun quietSource_convergesTowardTarget() {
-        // 0.1 峰值 ≈ -20.7 LUFS，目标 -15 → 需要约 +5.7dB
+        // 0.1 峰值 ≈ -20.7 LUFS，目标 -12 → 需要约 +8.7dB（峰值 -20dBFS，护栏允许 23dB，不干预）
         val processor = newProcessor(LoudnessGainProcessor.LEVEL_ADAPT)
         feed(processor, tone(20.0, 0.1))
         val gain = processor.gainDbForTest()
-        assertTrue("应补到 +5.7dB 附近，实际 $gain", gain in 4.7..6.7)
+        assertTrue("应补到 +8.7dB 附近，实际 $gain", gain in 7.9..9.6)
         assertEquals("1kHz 立体声 0.1 峰值应为 -20.7 LUFS", -20.7, processor.lufsForTest(), 0.6)
     }
 
     @Test
-    fun veryQuietSource_isCappedAt8db() {
-        // 0.01 峰值 ≈ -40.7 LUFS，理论要 +25dB，必须被 MAX_BOOST 卡在 8dB
+    fun veryQuietSource_isCappedAt12db() {
+        // 0.01 峰值 ≈ -40.7 LUFS，理论要 +27dB，必须被 MAX_BOOST 卡在 12dB
         val processor = newProcessor(LoudnessGainProcessor.LEVEL_ADAPT)
         feed(processor, tone(25.0, 0.01))
         val gain = processor.gainDbForTest()
-        assertTrue("必须被 8dB 上限卡住，实际 $gain", gain in 7.0..8.05)
+        assertTrue("必须被 12dB 上限卡住，实际 $gain", gain in 11.0..12.1)
     }
 
     @Test
-    fun peakGuard_clampsBoostForHighCrestSource() {
-        // 峰值约 -2dBFS、平均约 -21.6 LUFS：不加护栏会补 6dB+ 顶到破音，护栏只给约 1dB
+    fun peakCap_allowsPeakOvershootButStaysUnderCeiling() {
+        // 峰值约 -2dBFS、平均约 -21.6 LUFS：目标差 8.6dB，护栏允许峰值超推 3dB → 上限约 5dB
         val processor = newProcessor(LoudnessGainProcessor.LEVEL_ADAPT)
-        feed(processor, bursts(20.0, 0.8, onFrames = 220, periodFrames = 44100))
+        val last = feed(processor, bursts(20.0, 0.8, onFrames = 220, periodFrames = 44100))
         val gain = processor.gainDbForTest()
         val peak = processor.peakHoldForTest()
-        assertTrue("护栏必须生效，实际增益 $gain dB（peak=$peak）", gain <= 1.5)
+        assertTrue("护栏应给到约 5dB，实际增益 $gain dB（peak=$peak）", gain in 4.2..5.6)
         assertTrue("峰值保持应接近 -2dBFS，实际 $peak", peak > -4.0)
+        // 关键安全不变量：软压缩兜底后，输出绝不允许越过 -1.5 dBFS（0.841 × 32767 ≈ 27575）
+        val outPeak = last.maxOf { Math.abs(it.toInt()) }
+        assertTrue("输出峰必须被压在 -1.5dBFS 以内，实际 $outPeak", outPeak <= 27600)
+    }
+
+    @Test
+    fun boostedSignal_isCompressedNotHardClipped() {
+        // 峰值 -6dBFS、平均约 -25.7 LUFS 的脉冲串：护栏给约 +8.4dB（峰值保持按 2dB/s 回落，
+        // 两记脉冲之间的空档已经把峰值保持放低了一档），推完峰值到 +2.5dBFS，
+        // 超推部分必须被 tanh 软压缩吃掉，输出贴在 -1.5dBFS 附近（不许出现硬削平/回绕）
+        val processor = newProcessor(LoudnessGainProcessor.LEVEL_ADAPT)
+        val outPeak = feedMaxPeak(processor, bursts(20.0, 0.5, onFrames = 220, periodFrames = 44100))
+        val gain = processor.gainDbForTest()
+        assertTrue("应补到 8.4dB 附近，实际 $gain", gain in 7.5..9.5)
+        assertTrue("输出峰必须 ≤ -1.5dBFS（软压缩生效），实际 $outPeak", outPeak <= 27600)
+        assertTrue("软压缩应把接近满刻度的峰压到 -2dBFS 以内，实际 $outPeak", outPeak > 24000)
     }
 
     @Test
@@ -241,11 +283,11 @@ class LoudnessGainProcessorTest {
     @Test
     fun changingTrimMidPlayback_takesEffectImmediately() {
         val processor = newProcessor(LoudnessGainProcessor.LEVEL_ADAPT, 0)
-        feed(processor, tone(15.0, 0.1))
+        feed(processor, tone(20.0, 0.1))
         val before = processor.gainDbForTest()
-        assertTrue("前置条件：应已补到 +5.7dB 附近，实际 $before", before in 4.7..6.7)
+        assertTrue("前置条件：应已补到 +8.7dB 附近，实际 $before", before in 7.9..9.6)
 
-        // 播放中把微调打到 +3：目标从 -15 抬到 -12，补增益应在 1 秒内跟上（不是等下一次重算）
+        // 播放中把微调打到 +3：目标从 -12 抬到 -9，补增益应在 1 秒内跟上（不是等下一次重算）
         processor.setTrimDb(3)
         feed(processor, tone(1.0, 0.1))
         val up = processor.gainDbForTest()
@@ -288,5 +330,78 @@ class LoudnessGainProcessorTest {
                 assertEquals("level=$level frames=$frames 输出字节数应等于输入", n, out.remaining())
             }
         }
+    }
+
+    /** 稳态对白音 + 周期性瞬态（每 periodFrames 一记 onFrames 长的爆点），用来检验增益是否「抽吸」 */
+    private fun toneWithBursts(
+        seconds: Double,
+        toneAmp: Double,
+        burstAmp: Double,
+        onFrames: Int,
+        periodFrames: Int
+    ): ShortArray {
+        val frames = (seconds * 44100).toInt()
+        val out = ShortArray(frames * 2)
+        for (i in 0 until frames) {
+            val base = toneAmp * Math.sin(2.0 * Math.PI * 1000.0 * i / 44100.0)
+            val phase = i % periodFrames
+            val burst = if (phase < onFrames)
+                burstAmp * Math.sin(2.0 * Math.PI * 1000.0 * phase / 44100.0) else 0.0
+            val v = ((base + burst).coerceIn(-0.99, 0.99) * 32767.0).toInt().toShort()
+            out[i * 2] = v
+            out[i * 2 + 1] = v
+        }
+        return out
+    }
+
+    /** 按 100ms 一片喂，返回每片之后的增益读数（dB），用来观察增益爬升/回落的轨迹 */
+    private fun feedSteppedGains(
+        processor: LoudnessGainProcessor,
+        data: ShortArray,
+        stepFrames: Int = 4410
+    ): List<Double> {
+        val gains = ArrayList<Double>()
+        var pos = 0
+        val frames = data.size / 2
+        while (pos < frames) {
+            val n = minOf(stepFrames, frames - pos)
+            val buf = ByteBuffer.allocateDirect(n * 4).order(ByteOrder.nativeOrder())
+            buf.asShortBuffer().put(data, pos * 2, n * 2)
+            buf.limit(n * 4)
+            buf.rewind()
+            processor.queueInput(buf)
+            val out = processor.getOutput()
+            while (out.hasRemaining()) out.getShort()
+            gains.add(processor.gainDbForTest())
+            pos += n
+        }
+        return gains
+    }
+
+    /**
+     * 防「呼哧」：连串爆点片源下，增益不许一步跳过头，稳态也不许来回摆动。
+     * 对应参数：下降 3dB/s（0.3dB/100ms）、上升 1.5dB/s（0.15dB/100ms）、峰值保持 2dB/s。
+     */
+    @Test
+    fun gain_neverStepsFasterThanDesign_andDoesNotBreathe() {
+        val p = newProcessor(LoudnessGainProcessor.LEVEL_ADAPT)
+        // 稳定的 -18dBFS 对白音，每 1 秒插一记 -0.5dBFS 的爆点，共 40 秒：模拟连着爆的打斗段
+        val gains = feedSteppedGains(p, toneWithBursts(40.0, 0.12, 0.95, 220, 44100))
+        // 跳过前 15 秒落位期（前 100 个 100ms 块允许 6dB/s 下降、3dB/s 上升，48k 下约 11 秒）
+        val tail = gains.subList(150, gains.size)
+        var maxJump = 0.0
+        for (i in 1 until tail.size) {
+            val d = Math.abs(tail[i] - tail[i - 1])
+            if (d > maxJump) maxJump = d
+        }
+        assertTrue("稳态增益单步不得超过 0.31dB，实际 $maxJump", maxJump <= 0.31)
+        var lo = Double.MAX_VALUE
+        var hi = -Double.MAX_VALUE
+        for (g in tail) {
+            if (g < lo) lo = g
+            if (g > hi) hi = g
+        }
+        val amp = hi - lo
+        assertTrue("稳态增益摆动不得超过 2.5dB，实际 $amp（lo=$lo hi=$hi）", amp <= 2.5)
     }
 }

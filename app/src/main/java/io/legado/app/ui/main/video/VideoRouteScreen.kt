@@ -2311,8 +2311,12 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
     // 写死值和实际高度对不上时，面板上沿之上会多出一条「既不属于面板、也不属于手势层」的死区，
     // 实测表现就是「点控制条没反应、连点几次才收起」。这里改成由面板自己上报实测高度。
     val controlsDensity = LocalDensity.current
+    // 面板离屏幕底部还有一段距离（横屏 32dp / 竖屏 12dp，见面板自己的 padding bottom）。
+    // 只让「面板高度」是不够的：那样手势层还会盖住面板最上面那道内边距（进度条那一行），
+    // 结果是拖动进度条被当成画面快进手势，进度条点不动。这里把这段距离一起让出去。
+    val controlsPanelBottomPad = if (isLandscape) 32.dp else 12.dp
     val gesturePadBottom = if (controlsShown && controlsPanelHeightPx > 0) {
-        with(controlsDensity) { controlsPanelHeightPx.toDp() }
+        with(controlsDensity) { controlsPanelHeightPx.toDp() } + controlsPanelBottomPad
     } else 0.dp
     val gestureLayer = Modifier.fillMaxSize()
         .padding(start = gesturePadH, end = gesturePadH, top = gesturePadTop, bottom = gesturePadBottom)
@@ -2739,7 +2743,10 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
                 // 底部控制面板。
                 // 1) onGloballyPositioned 上报实测高度，手势层底部让位按它算（消除写死高度造成的死区）；
                 // 2) 面板自身可点击=收起控制条（和点画面空白一致）；子控件（按钮/进度条/档位）先消费，不受影响。
-                Box(modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = if (isLandscape) 40.dp else 12.dp).widthIn(max = if (isLandscape) 600.dp else 360.dp).fillMaxWidth(0.9f).background(Color(0xB31A1A1A), RoundedCornerShape(16.dp)).border(1.dp, Color.White.copy(alpha = 0.1f), RoundedCornerShape(16.dp)).onGloballyPositioned { controlsPanelHeightPx = it.size.height }.clickable(indication = null, interactionSource = remember { MutableInteractionSource() }) { showControls = false }.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                // 面板尺寸＝方案 A：横向长度恢复原样（600dp / 90%），高度从 92dp 收到 82dp：
+                // 上下内边距 8→4、两行间距 4→2，进度条/上下集/播放键尺寸全部保持原样（不收小触摸目标）。
+                // 档位条、片头片尾点击、选集抽屉等交互逻辑一律未改动。
+                Box(modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = controlsPanelBottomPad).widthIn(max = if (isLandscape) 600.dp else 360.dp).fillMaxWidth(0.9f).background(Color(0xB31A1A1A), RoundedCornerShape(16.dp)).border(1.dp, Color.White.copy(alpha = 0.1f), RoundedCornerShape(16.dp)).onGloballyPositioned { controlsPanelHeightPx = it.size.height }.clickable(indication = null, interactionSource = remember { MutableInteractionSource() }) { showControls = false }.padding(horizontal = 12.dp, vertical = 4.dp)) {
                     Column(modifier = Modifier.fillMaxWidth()) {
                         // 倍速直选条：点 1.0x 直接在控制条内展开，点一下目标档位就生效，不再走会被裁掉的浮层菜单
                         if (showSpeedMenu) {
@@ -2800,7 +2807,7 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
                             }
                             AppText(text = formatSmartTime(duration), color = Color.White, fontSize = 12.sp)
                         }
-                        Spacer(modifier = Modifier.height(4.dp))
+                        Spacer(modifier = Modifier.height(2.dp))
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                             Text(text = "${playbackSpeed}x", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(8.dp).combinedClickable(
                                 onClick = { showSpeedMenu = !showSpeedMenu },
