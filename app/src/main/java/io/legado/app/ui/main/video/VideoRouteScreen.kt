@@ -2546,6 +2546,9 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
     // 只让「面板高度」是不够的：那样手势层还会盖住面板最上面那道内边距（进度条那一行），
     // 结果是拖动进度条被当成画面快进手势，进度条点不动。这里把这段距离一起让出去。
     val controlsPanelBottomPad = if (isLandscape) 14.dp else 12.dp
+    // 横屏播放器 HUD 统一横向安全边距：顶栏、侧键栏、底部控制区共用同一条视觉网格。
+    val landscapeHudHorizontalPadding = 46.dp
+    val landscapeHudCircleButtonSize = 46.dp
     val gesturePadBottom = if (controlsShown && controlsPanelHeightPx > 0) {
         with(controlsDensity) { controlsPanelHeightPx.toDp() } + controlsPanelBottomPad
     } else 0.dp
@@ -2965,18 +2968,19 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
         // 但此时不写 showControls，怕打断手势 —— 真正收起到 onDragEnd/onDragCancel 里做。
         AnimatedVisibility(visible = showControls && gestureType.isEmpty(), enter = fadeIn(), exit = fadeOut(tween(150)), modifier = Modifier.fillMaxSize()) {
             Box(modifier = Modifier.fillMaxSize()) {
-                Column(modifier = Modifier.align(Alignment.CenterStart).padding(start = 24.dp), verticalArrangement = Arrangement.spacedBy(30.dp)) {
+                Column(modifier = Modifier.align(Alignment.CenterStart).padding(start = if (isLandscape) landscapeHudHorizontalPadding else 24.dp), verticalArrangement = Arrangement.spacedBy(30.dp)) {
                     Surface(color = Color.White.copy(alpha = 0.1f), shape = CircleShape, border = BorderStroke(1.dp, Color.White.copy(alpha = 0.2f))) {
-                        IconButton(onClick = { if (isLandscape) activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT else activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE }) { Icon(painter = painterResource(R.drawable.ic_video_orientation), contentDescription = "旋转屏幕", tint = Color.White, modifier = Modifier.size(24.dp)) }
+                        IconButton(onClick = { if (isLandscape) activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT else activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE }, modifier = Modifier.size(if (isLandscape) landscapeHudCircleButtonSize else 48.dp)) { Icon(painter = painterResource(R.drawable.ic_video_orientation), contentDescription = "旋转屏幕", tint = Color.White, modifier = Modifier.size(24.dp)) }
                     }
                     // 一起看入口：和旋转按钮同一套圆形样式，建房后按钮右上角挂人数/待审批角标
                     WatchPartyHud(
+                        buttonSize = if (isLandscape) landscapeHudCircleButtonSize else 48.dp,
                         state = partyState,
                         onOpenSettings = { showPartyPanel = true },
                     )
                 }
 
-                Column(modifier = Modifier.align(Alignment.CenterEnd).padding(end = 24.dp), verticalArrangement = Arrangement.spacedBy(30.dp)) {
+                Column(modifier = Modifier.align(Alignment.CenterEnd).padding(end = if (isLandscape) landscapeHudHorizontalPadding else 24.dp), verticalArrangement = Arrangement.spacedBy(30.dp)) {
                     Surface(color = Color.White.copy(alpha = 0.1f), shape = CircleShape, border = BorderStroke(1.dp, Color.White.copy(alpha = 0.2f))) {
                         IconButton(onClick = {
                             if (isInMultiWindowMode) return@IconButton
@@ -2993,7 +2997,7 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
                                     safeActivity.window.decorView.post { val success = safeActivity.enterPictureInPictureMode(paramsBuilder.build()); if (success) isInPip.value = true else playerToastMessage = "画中画启动失败，请检查系统权限是否已开启" }
                                 } catch (e: Exception) { playerToastMessage = "画中画启动异常：${e.message ?: "权限被系统拦截"}" }
                             } else playerToastMessage = "Android 8.0 及以上才支持画中画"
-                        }) {
+                        }, modifier = Modifier.size(if (isLandscape) landscapeHudCircleButtonSize else 48.dp)) {
                             Icon(
                                 painter = painterResource(R.drawable.ic_video_pip),
                                 contentDescription = "画中画",
@@ -3003,7 +3007,7 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
                         }
                     }
                     Surface(color = Color.White.copy(alpha = 0.1f), shape = CircleShape, border = BorderStroke(1.dp, Color.White.copy(alpha = 0.2f))) {
-                        IconButton(onClick = { isLocked = true; showControls = false; showUnlockIcon = true }) {
+                        IconButton(onClick = { isLocked = true; showControls = false; showUnlockIcon = true }, modifier = Modifier.size(if (isLandscape) landscapeHudCircleButtonSize else 48.dp)) {
                             Icon(
                                 painter = painterResource(R.drawable.ic_video_lock),
                                 contentDescription = "锁定",
@@ -3014,7 +3018,7 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
                     }
                 }
 
-                Row(modifier = Modifier.fillMaxWidth().background(Brush.verticalGradient(listOf(Color(0xAA000000), Color.Transparent))).then(if (!isLandscape) Modifier.statusBarsPadding() else Modifier).padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Row(modifier = Modifier.fillMaxWidth().background(Brush.verticalGradient(listOf(Color(0xAA000000), Color.Transparent))).then(if (!isLandscape) Modifier.statusBarsPadding() else Modifier).padding(horizontal = if (isLandscape) landscapeHudHorizontalPadding else 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                     IconButton(onClick = onBack) {
                         Icon(
                             painter = painterResource(R.drawable.ic_video_back),
@@ -3058,7 +3062,7 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
 
                 // 底部控制面板。
                 // onGloballyPositioned 上报实测高度，手势层底部让位按它计算；面板空白点击可收起控制条。
-                // 510：横屏手机宽度铺满并保留 16dp 内容边距，大屏用 960dp 上限避免过度拉伸；竖屏尺寸保持原样。
+                // 510：横屏手机宽度铺满并保留统一 HUD 横向边距，大屏用 960dp 上限避免过度拉伸；竖屏尺寸保持原样。
                 Box(modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = controlsPanelBottomPad).widthIn(max = if (isLandscape) 960.dp else 360.dp).fillMaxWidth(if (isLandscape) 1f else 0.9f)
                         // 509：横屏去掉卡片底色与描边（改由底部渐变承托）；竖屏完整保留原卡片材质。
                         .then(
@@ -3070,7 +3074,7 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
                                     .border(1.dp, Color.White.copy(alpha = 0.1f), RoundedCornerShape(16.dp))
                             }
                         )
-                        .onGloballyPositioned { controlsPanelHeightPx = it.size.height }.clickable(indication = null, interactionSource = remember { MutableInteractionSource() }) { showControls = false }.padding(horizontal = if (isLandscape) 16.dp else 12.dp, vertical = if (isLandscape) 6.dp else 4.dp)) {
+                        .onGloballyPositioned { controlsPanelHeightPx = it.size.height }.clickable(indication = null, interactionSource = remember { MutableInteractionSource() }) { showControls = false }.padding(horizontal = if (isLandscape) landscapeHudHorizontalPadding else 12.dp, vertical = if (isLandscape) 6.dp else 4.dp)) {
                     Column(modifier = Modifier.fillMaxWidth()) {
                         // 倍速直选条：点 1.0x 直接在控制条内展开，点一下目标档位就生效，不再走会被裁掉的浮层菜单
                         if (showSpeedMenu) {

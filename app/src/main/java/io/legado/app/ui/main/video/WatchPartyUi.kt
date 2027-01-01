@@ -33,6 +33,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -56,6 +57,7 @@ private val partyLine = Color(0xFFE6E7EB)
 @Composable
 fun WatchPartyHud(
     modifier: Modifier = Modifier,
+    buttonSize: Dp = 48.dp,
     state: WatchPartyState,
     onOpenSettings: () -> Unit,
 ) {
@@ -70,7 +72,7 @@ fun WatchPartyHud(
             // 点开房间卡片；长按直接复制邀请码（房主想再发一个人时不用中断播放）
             Box(
                 modifier = Modifier
-                    .size(48.dp)
+                    .size(buttonSize)
                     .combinedClickable(
                         onClick = onOpenSettings,
                         onLongClick = {
