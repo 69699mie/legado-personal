@@ -117,11 +117,13 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
@@ -171,15 +173,23 @@ import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import androidx.media3.ui.SubtitleView
 import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
+import coil3.request.allowHardware
+import coil3.toBitmap
+import io.legado.app.R
 import io.legado.app.data.repository.VideoSettingsRepository
+import io.legado.app.help.coil.VideoImageCache
 import io.legado.app.help.video.AutoAdvancePolicy
 import io.legado.app.help.video.VideoCacheManager
+import io.legado.app.ui.main.video.offline.OfflineEpisode
+import io.legado.app.ui.main.video.offline.VideoOffline
 import io.legado.app.help.video.VideoSeasonTitle
 import io.legado.app.help.BackupToastGate
 import io.legado.app.help.storage.Backup
 import io.legado.app.help.watchparty.WatchPartyConfig
 import io.legado.app.help.watchparty.WatchPartySession
 import io.legado.app.ui.main.video.proxy.LocalProxyServer
+import io.legado.app.ui.widget.components.alert.AppAlertDialog
 import io.legado.app.ui.widget.components.text.AppText
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -192,6 +202,7 @@ import org.koin.androidx.compose.koinViewModel
 import org.koin.compose.koinInject
 import sh.calvin.reorderable.ReorderableItem
 import sh.calvin.reorderable.rememberReorderableLazyListState
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.ArrayList
@@ -201,6 +212,9 @@ import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import java.text.Collator
+
+private const val MEDIA_ARTWORK_SIZE_PX = 512
+private const val MEDIA_ARTWORK_JPEG_QUALITY = 90
 
 data class RecentWatchedItem(
     val fid: String,
@@ -411,7 +425,7 @@ fun VideoScraperScreen(isActive: Boolean = true, modifier: Modifier = Modifier, 
     var showManualScrapeDialog by remember { mutableStateOf(false) }
     var showAllHistoryPage by remember { mutableStateOf(false) }
 
-    // 回到前台静默同步网盘（限频 5 分钟，ViewModel 里再判一次），删掉的文件不用退出重进才消失
+    // 回到前台静默同步网盘（成功后限频 30 秒，失败短退避，ViewModel 里再判一次）
     val libraryLifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(libraryLifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -419,6 +433,20 @@ fun VideoScraperScreen(isActive: Boolean = true, modifier: Modifier = Modifier, 
         }
         libraryLifecycleOwner.lifecycle.addObserver(observer)
         onDispose { libraryLifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+    LaunchedEffect(Unit) {
+        viewModel.scanMessages.collect { message ->
+            android.widget.Toast.makeText(context, message, android.widget.Toast.LENGTH_SHORT).show()
+        }
+    }
+    val enteringVideoPlayer = uiState.playUrl != null ||
+        uiState.currentPlayFile != null ||
+        uiState.isDirectPlay
+    LaunchedEffect(enteringVideoPlayer) {
+        // 不等播放器内部第一帧再转横屏：点击剧集的同一帧先请求方向，减少“先竖后横”的闪烁。
+        if (enteringVideoPlayer && activity?.isInPictureInPictureMode != true) {
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        }
     }
     if (io.legado.app.BuildConfig.TEST_HOOKS) {
         // 仅测试包：把 ViewModel 挂到测试总线，adb 可直接触发刷新/查询
@@ -615,24 +643,21 @@ fun VideoScraperScreen(isActive: Boolean = true, modifier: Modifier = Modifier, 
                 Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
                     AppText(text = "影视库", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f).padding(start = 16.dp))
                     IconButton(onClick = { showSettingsDialog = true }) { Icon(Icons.Default.Settings, contentDescription = "设置") }
+                    // 刷新/扫描按钮始终可见；加载时按钮内部显示进度环且不可点
                     LibraryScanButton(
                         isLoading = uiState.isLoading,
                         progress = scanProgress,
                         done = uiState.scanDone,
                         total = uiState.scanTotal,
                         showDone = showScanDone,
-                        onClick = { viewModel.loadLibraryVideos() },
+                        onClick = { viewModel.onManualScanClick() },
                     )
                 }
                 if (showScanLine) {
-                    Box(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp).background(
-                            Color(0xFFF2F2F2), RoundedCornerShape(8.dp)
-                        ).padding(horizontal = 10.dp, vertical = 6.dp),
-                        contentAlignment = Alignment.CenterStart,
-                    ) {
-                        AppText(scanLineText, color = Color(0xFF555555), style = MaterialTheme.typography.bodySmall)
-                    }
+                    // 头像环统一收到右上角按钮，这里只保留进度文字
+                    ScrapeProgressRow(
+                        text = scanLineText,
+                    )
                 }
                 if (uiState.errorMsg != null && !uiState.isLoading) { Box(modifier = Modifier.fillMaxWidth().background(Color(0xFFFFCDD2)).padding(8.dp), contentAlignment = Alignment.Center) { AppText(uiState.errorMsg!!, color = Color.Red, style = MaterialTheme.typography.bodySmall) } }
                 if (showSyncMessage && uiState.syncMessage != null) { Box(modifier = Modifier.fillMaxWidth().background(Color(0xFFEEEEEE)).padding(6.dp), contentAlignment = Alignment.Center) { AppText(uiState.syncMessage!!, color = Color(0xFF555555), style = MaterialTheme.typography.bodySmall) } }
@@ -708,6 +733,15 @@ fun VideoScraperScreen(isActive: Boolean = true, modifier: Modifier = Modifier, 
     if (showWebLoginDialog) { Dialog(onDismissRequest = { showWebLoginDialog = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) { Box(modifier = Modifier.fillMaxSize().background(Color.White).statusBarsPadding()) { WebLoginView(onLoginSuccess = { cookie -> viewModel.loginWithCapturedCookie(cookie); showWebLoginDialog = false; showSettingsDialog = false }, onCancel = { showWebLoginDialog = false }) } } }
     if (showManualScrapeDialog && manualScrapeSeries != null) ManualScrapeDialog(series = manualScrapeSeries!!, viewModel = viewModel, onDismiss = { showManualScrapeDialog = false })
     if (showClearHistoryConfirm) { AlertDialog(onDismissRequest = { showClearHistoryConfirm = false }, title = { AppText("清空历史记录", fontWeight = FontWeight.Bold) }, text = { AppText("确定要清空所有历史观看记录吗？此操作不可恢复。") }, confirmButton = { TextButton(onClick = { viewModel.clearRecentWatched(); showClearHistoryConfirm = false }) { AppText("清空", color = Color.Red) } }, dismissButton = { TextButton(onClick = { showClearHistoryConfirm = false }) { AppText("取消", color = Color.Gray) } }) }
+    AppAlertDialog(
+        show = uiState.directPlayError != null,
+        onDismissRequest = viewModel::dismissDirectPlayError,
+        title = "获取原画直链失败",
+        text = uiState.directPlayError,
+        confirmText = "确定",
+        onConfirm = viewModel::dismissDirectPlayError,
+        onDismiss = null
+    )
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -719,7 +753,7 @@ fun BannerCarousel(seriesList: List<MediaSeries>, onSelect: ((MediaSeries) -> Un
         HorizontalPager(state = pagerState, contentPadding = PaddingValues(horizontal = 16.dp), pageSpacing = 8.dp) { page ->
             val series = seriesList[page]
             Box(modifier = Modifier.fillMaxSize().clip(RoundedCornerShape(12.dp)).then(if (onSelect != null) Modifier.clickable { onSelect(series) } else Modifier)) {
-                AsyncImage(model = series.backdropUrl, contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                AsyncImage(imageLoader = VideoImageCache.imageLoader, model = series.backdropUrl, contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
                 Box(modifier = Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = 0.8f)), startY = 200f, endY = 600f)))
                 Column(modifier = Modifier.align(Alignment.BottomStart).padding(16.dp)) {
                     AppText(text = series.title, color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -736,7 +770,7 @@ fun BannerCarousel(seriesList: List<MediaSeries>, onSelect: ((MediaSeries) -> Un
 fun RecentWatchedCard(item: RecentWatchedItem, onClick: () -> Unit) {
     Column(modifier = Modifier.width(110.dp).clickable { onClick() }) {
         Box(modifier = Modifier.fillMaxWidth().aspectRatio(2f / 3f).clip(RoundedCornerShape(8.dp)).background(Color.DarkGray), contentAlignment = Alignment.Center) {
-            if (item.coverPath.isNotEmpty()) AsyncImage(model = item.coverPath, contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop) else Icon(Icons.Default.Movie, null, tint = Color.LightGray)
+            if (item.coverPath.isNotEmpty()) AsyncImage(imageLoader = VideoImageCache.imageLoader, model = item.coverPath, contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop) else Icon(Icons.Default.Movie, null, tint = Color.LightGray)
         }
         AppText(text = item.seriesTitle, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 4.dp), fontWeight = FontWeight.Bold)
     }
@@ -746,7 +780,7 @@ fun RecentWatchedCard(item: RecentWatchedItem, onClick: () -> Unit) {
 fun RecentWatchedGridCard(item: RecentWatchedItem, isSelectionMode: Boolean, isSelected: Boolean, onClick: () -> Unit) {
     Column(modifier = Modifier.fillMaxWidth().clickable { onClick() }) {
         Box(modifier = Modifier.fillMaxWidth().aspectRatio(2f / 3f).clip(RoundedCornerShape(8.dp)).background(Color.DarkGray), contentAlignment = Alignment.Center) {
-            if (item.coverPath.isNotEmpty()) AsyncImage(model = item.coverPath, contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop) else Icon(Icons.Default.Movie, null, tint = Color.LightGray)
+            if (item.coverPath.isNotEmpty()) AsyncImage(imageLoader = VideoImageCache.imageLoader, model = item.coverPath, contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop) else Icon(Icons.Default.Movie, null, tint = Color.LightGray)
             if (isSelectionMode) Box(modifier = Modifier.align(Alignment.TopEnd).padding(8.dp).size(24.dp).background(if (isSelected) Color(0xFF333333) else Color.Black.copy(alpha = 0.5f), RoundedCornerShape(4.dp)).border(1.dp, Color.White, RoundedCornerShape(4.dp)), contentAlignment = Alignment.Center) { if (isSelected) Icon(Icons.Default.Check, null, tint = Color.White, modifier = Modifier.size(16.dp)) }
         }
         AppText(text = item.seriesTitle, style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 4.dp), fontWeight = FontWeight.Bold)
@@ -942,7 +976,7 @@ private fun ManualScrapeDialog(series: MediaSeries, viewModel: VideoScraperViewM
                                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
                                         ) {
                                             Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                                                AsyncImage(model = result.posterUrl, contentDescription = null, modifier = Modifier.size(60.dp, 90.dp).clip(RoundedCornerShape(8.dp)).background(Color.LightGray), contentScale = ContentScale.Crop)
+                                                AsyncImage(imageLoader = VideoImageCache.imageLoader, model = result.posterUrl, contentDescription = null, modifier = Modifier.size(60.dp, 90.dp).clip(RoundedCornerShape(8.dp)).background(Color.LightGray), contentScale = ContentScale.Crop)
                                                 Column(modifier = Modifier.padding(start = 16.dp).weight(1f)) {
                                                     AppText(text = result.title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                                                     AppText(text = "${result.year} | ${if (result.mediaType == "movie") "电影" else "剧集"}", style = MaterialTheme.typography.bodyMedium, color = Color.Gray)
@@ -976,7 +1010,7 @@ private fun ManualScrapeDialog(series: MediaSeries, viewModel: VideoScraperViewM
                                                 .border(if (isSelected) 3.dp else 0.dp, Color(0xFF333333), RoundedCornerShape(8.dp))
                                                 .clickable { selectedPoster = url }
                                         ) {
-                                            AsyncImage(model = url, contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                                            AsyncImage(imageLoader = VideoImageCache.imageLoader, model = url, contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
                                             if (isSelected) {
                                                 Box(
                                                     modifier = Modifier
@@ -1009,7 +1043,7 @@ private fun ManualScrapeDialog(series: MediaSeries, viewModel: VideoScraperViewM
                                                 .border(if (isSelected) 3.dp else 0.dp, Color(0xFF333333), RoundedCornerShape(8.dp))
                                                 .clickable { selectedBackdrop = url }
                                         ) {
-                                            AsyncImage(model = url, contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                                            AsyncImage(imageLoader = VideoImageCache.imageLoader, model = url, contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
                                             if (isSelected) {
                                                 Box(
                                                     modifier = Modifier
@@ -1180,6 +1214,8 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
         val req = partyStateForLink.linkRequest ?: return@LaunchedEffect
         if (!partyStateForLink.isHost) return@LaunchedEffect
         if (req.fid != currentFile.fid || url.isBlank()) return@LaunchedEffect
+        // 本地文件不能当直链发给别人（对面手机上没有这个文件）
+        if (url.startsWith("file://")) return@LaunchedEffect
         val sizeForPeer = if (currentFile.size > 0L) currentFile.size
         else (probedSizes[currentFile.fid] ?: 0L)
         io.legado.app.help.watchparty.WatchPartySession.respondLink(req.userId, req.fid, url, sizeForPeer)
@@ -1197,6 +1233,34 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
 
             if (!cleanTmdbTitle.isNullOrBlank()) "$cleanBaseTitle 第${epNum}集 $cleanTmdbTitle" else "$cleanBaseTitle 第${epNum}集"
         } else latestSeries.title
+    }
+
+    val mediaArtworkUrl = latestSeries.posterUrl?.takeIf { it.isNotBlank() }
+        ?: latestSeries.backdropUrl?.takeIf { it.isNotBlank() }
+    var mediaArtworkBytes by remember(currentFile.fid, mediaArtworkUrl) {
+        mutableStateOf<ByteArray?>(null)
+    }
+    LaunchedEffect(currentFile.fid, mediaArtworkUrl) {
+        if (mediaArtworkUrl.isNullOrBlank()) {
+            mediaArtworkBytes = null
+            return@LaunchedEffect
+        }
+        mediaArtworkBytes = withContext(Dispatchers.IO) {
+            runCatching {
+                val result = VideoImageCache.imageLoader.execute(
+                    ImageRequest.Builder(context)
+                        .data(mediaArtworkUrl)
+                        .allowHardware(false)
+                        .size(MEDIA_ARTWORK_SIZE_PX, MEDIA_ARTWORK_SIZE_PX)
+                        .build()
+                )
+                val bitmap = result.image?.toBitmap() ?: return@runCatching null
+                ByteArrayOutputStream().use { output ->
+                    bitmap.compress(Bitmap.CompressFormat.JPEG, MEDIA_ARTWORK_JPEG_QUALITY, output)
+                    output.toByteArray()
+                }
+            }.getOrNull()
+        }
     }
 
     // 一起看广播里只带「剧名 + 第几集」，不要把网盘里随便命名的文件名甩给对方
@@ -1495,6 +1559,153 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
     val mediaSession = remember { MediaSession.Builder(context, exoPlayer).build() }
     DisposableEffect(mediaSession) { onDispose { mediaSession.release() } }
 
+    LaunchedEffect(dynamicTitle, mediaArtworkUrl, mediaArtworkBytes, loadedFid) {
+        if (loadedFid != currentFile.fid) return@LaunchedEffect
+        val currentItem = exoPlayer.currentMediaItem ?: return@LaunchedEffect
+        val metadata = buildVideoMediaMetadata(
+            title = dynamicTitle,
+            artworkUrl = mediaArtworkUrl,
+            artworkBytes = mediaArtworkBytes
+        )
+        exoPlayer.replaceMediaItem(
+            exoPlayer.currentMediaItemIndex,
+            currentItem.buildUpon().setMediaMetadata(metadata).build()
+        )
+    }
+
+    // 509 蓝牙音频断续诊断（tag=BtAudioDiag）：
+    // 只注册监听并输出日志，不请求音频焦点、不暂停播放、不改音频属性/路由，避免影响既有行为。
+    // hooktest/debug 包保留日志；正式 release 的 proguard-log-strip 会移除 android.util.Log 调用。
+    DisposableEffect(exoPlayer, context) {
+        val tag = "BtAudioDiag"
+        val a2dpActiveDeviceAction = "android.bluetooth.a2dp.profile.action.ACTIVE_DEVICE_CHANGED"
+        val audioManager = context.getSystemService(android.content.Context.AUDIO_SERVICE) as? android.media.AudioManager
+
+        fun routeSnapshot(): String = try {
+            val outputs = audioManager
+                ?.getDevices(android.media.AudioManager.GET_DEVICES_OUTPUTS)
+                ?.filter { it.isSink }
+                ?.joinToString(separator = "|") { d ->
+                    "type=${d.type},name=${d.productName},ch=${d.channelCounts?.joinToString("/") ?: "-"}"
+                }
+            "mode=${audioManager?.mode} outputs=[$outputs]"
+        } catch (e: Exception) {
+            "routeErr=${e.javaClass.simpleName}:${e.message}"
+        }
+
+        val playerListener = object : androidx.media3.exoplayer.analytics.AnalyticsListener {
+            override fun onPlaybackStateChanged(
+                eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime,
+                state: Int
+            ) {
+                android.util.Log.i(
+                    tag,
+                    "state=$state playWhenReady=${exoPlayer.playWhenReady} isPlaying=${exoPlayer.isPlaying} pos=${exoPlayer.currentPosition} ${routeSnapshot()}"
+                )
+            }
+
+            override fun onIsPlayingChanged(
+                eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime,
+                isPlaying: Boolean
+            ) {
+                android.util.Log.i(
+                    tag,
+                    "isPlaying=$isPlaying pos=${exoPlayer.currentPosition} ${routeSnapshot()}"
+                )
+            }
+
+            override fun onAudioUnderrun(
+                eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime,
+                bufferSize: Int,
+                bufferSizeMs: Long,
+                elapsedMs: Long
+            ) {
+                android.util.Log.w(
+                    tag,
+                    "AUDIO_UNDERRUN bufferSize=$bufferSize bufferMs=${bufferSizeMs} elapsedMs=$elapsedMs pos=${exoPlayer.currentPosition}"
+                )
+            }
+
+            override fun onAudioSinkError(
+                eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime,
+                audioSinkError: Exception
+            ) {
+                android.util.Log.e(tag, "AUDIO_SINK_ERROR pos=${exoPlayer.currentPosition}", audioSinkError)
+            }
+        }
+        exoPlayer.addAnalyticsListener(playerListener)
+
+        val deviceCallback = object : android.media.AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(addedDevices: Array<out android.media.AudioDeviceInfo>) {
+                addedDevices.forEach { d ->
+                    android.util.Log.i(
+                        tag,
+                        "DEVICE_ADDED type=${d.type} name=${d.productName} ch=${d.channelCounts?.joinToString("/") ?: "-"}"
+                    )
+                }
+                android.util.Log.i(tag, routeSnapshot())
+            }
+
+            override fun onAudioDevicesRemoved(removedDevices: Array<out android.media.AudioDeviceInfo>) {
+                removedDevices.forEach { d ->
+                    android.util.Log.i(tag, "DEVICE_REMOVED type=${d.type} name=${d.productName}")
+                }
+                android.util.Log.i(tag, routeSnapshot())
+            }
+        }
+        audioManager?.registerAudioDeviceCallback(deviceCallback, null)
+
+        val noisyReceiver = object : android.content.BroadcastReceiver() {
+            override fun onReceive(ctx: android.content.Context?, intent: android.content.Intent?) {
+                when (intent?.action) {
+                    android.media.AudioManager.ACTION_AUDIO_BECOMING_NOISY ->
+                        android.util.Log.w(tag, "BECOMING_NOISY：系统判定音频将切回扬声器（蓝牙断开/掉线）")
+
+                    android.bluetooth.BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED -> {
+                        val state = intent.getIntExtra(android.bluetooth.BluetoothA2dp.EXTRA_STATE, -1)
+                        val name = runCatching {
+                            @Suppress("DEPRECATION")
+                            intent.getParcelableExtra<android.bluetooth.BluetoothDevice>(android.bluetooth.BluetoothDevice.EXTRA_DEVICE)?.name
+                        }.getOrNull()
+                        android.util.Log.i(tag, "A2DP_CONN_STATE=$state dev=$name")
+                    }
+
+                    a2dpActiveDeviceAction -> {
+                        val name = runCatching {
+                            @Suppress("DEPRECATION")
+                            intent.getParcelableExtra<android.bluetooth.BluetoothDevice>(android.bluetooth.BluetoothDevice.EXTRA_DEVICE)?.name
+                        }.getOrNull()
+                        android.util.Log.i(tag, "A2DP_ACTIVE_DEVICE_CHANGED dev=$name")
+                    }
+
+                    android.media.AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED -> {
+                        val sco = intent.getIntExtra(android.media.AudioManager.EXTRA_SCO_AUDIO_STATE, -1)
+                        android.util.Log.i(tag, "SCO_STATE=$sco（通话/SCO 链路切换可能造成音质突变或断续）")
+                    }
+                }
+            }
+        }
+        val filter = android.content.IntentFilter().apply {
+            addAction(android.media.AudioManager.ACTION_AUDIO_BECOMING_NOISY)
+            addAction(android.bluetooth.BluetoothA2dp.ACTION_CONNECTION_STATE_CHANGED)
+            addAction(a2dpActiveDeviceAction)
+            addAction(android.media.AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED)
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            context.registerReceiver(noisyReceiver, filter, android.content.Context.RECEIVER_EXPORTED)
+        } else {
+            context.registerReceiver(noisyReceiver, filter)
+        }
+
+        android.util.Log.i(tag, "diag registered. ${routeSnapshot()}")
+
+        onDispose {
+            runCatching { exoPlayer.removeAnalyticsListener(playerListener) }
+            runCatching { audioManager?.unregisterAudioDeviceCallback(deviceCallback) }
+            runCatching { context.unregisterReceiver(noisyReceiver) }
+        }
+    }
+
     // 进度落库：10 秒一次 + 关键时刻补写（暂停/退出/切集/播完/拖完松手），避免每秒写库。
     // 记住"上次写进去的是哪一集、什么位置"，同一秒的重复值直接跳过。
     var lastWrittenFid by remember { mutableStateOf("") }
@@ -1763,6 +1974,14 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
 
         var totalLength = currentFile.size
 
+        // 离线下载过的那一集：url 是本地文件，大小直接量本地文件，不去联网探测
+        val localPlayFile = if (url.startsWith("file://")) {
+            File(android.net.Uri.parse(url).path ?: "")
+        } else null
+        if (localPlayFile != null && localPlayFile.exists()) {
+            totalLength = localPlayFile.length()
+        }
+
         val cacheFile = File(context.cacheDir, "proxy_${currentFile.fid}.mp4")
 
         // 跟着房主播的直链是「房主账号」解析出来的，本机 Cookie 对它是多余的凭据，
@@ -1806,20 +2025,32 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
             }
         }
 
-        proxyServer.registerVideo(
-            id = currentFile.fid,
-            url = url,
-            headers = headers,
-            file = cacheFile,
-            totalLength = totalLength,
-            downloadThreads = autoThreads,
-            refreshUrl = refreshUrl
-        )
-
-        val proxyUrl = proxyServer.proxyUrlFor(currentFile.fid)
+        // 这一集手机里已经有完整文件（离线下载过）：直接读本地，不挂代理、不联网。
+        // 没有就照旧走本机代理边下边播，在线播放的行为一点没变。
+        val playUri = if (localPlayFile != null && localPlayFile.exists() && localPlayFile.length() > 0) {
+            android.util.Log.d("Video", "本地播放 fid=${currentFile.fid} len=${localPlayFile.length()}")
+            android.net.Uri.fromFile(localPlayFile)
+        } else {
+            proxyServer.registerVideo(
+                id = currentFile.fid,
+                url = url,
+                headers = headers,
+                file = cacheFile,
+                totalLength = totalLength,
+                downloadThreads = autoThreads,
+                refreshUrl = refreshUrl
+            )
+            android.net.Uri.parse(proxyServer.proxyUrlFor(currentFile.fid))
+        }
         val mediaItem = MediaItem.Builder()
-            .setUri(proxyUrl)
-            .setMediaMetadata(MediaMetadata.Builder().setTitle(title).build())
+            .setUri(playUri)
+            .setMediaMetadata(
+                buildVideoMediaMetadata(
+                    title = dynamicTitle,
+                    artworkUrl = mediaArtworkUrl,
+                    artworkBytes = mediaArtworkBytes
+                )
+            )
             .build()
         // 播放器读的是本机代理（localhost）。慢网下代理要等分片补上来，默认读超时 8s 会把"慢"判成"错"，
         // 这里放宽到 90s（比代理侧 60s 的等待更久），让慢网表现为缓冲而不是报错。
@@ -2311,10 +2542,10 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
     // 写死值和实际高度对不上时，面板上沿之上会多出一条「既不属于面板、也不属于手势层」的死区，
     // 实测表现就是「点控制条没反应、连点几次才收起」。这里改成由面板自己上报实测高度。
     val controlsDensity = LocalDensity.current
-    // 面板离屏幕底部还有一段距离（横屏 32dp / 竖屏 12dp，见面板自己的 padding bottom）。
+    // 面板离屏幕底部保留少量距离（横屏 14dp / 竖屏 12dp，见面板自己的 padding bottom）。
     // 只让「面板高度」是不够的：那样手势层还会盖住面板最上面那道内边距（进度条那一行），
     // 结果是拖动进度条被当成画面快进手势，进度条点不动。这里把这段距离一起让出去。
-    val controlsPanelBottomPad = if (isLandscape) 32.dp else 12.dp
+    val controlsPanelBottomPad = if (isLandscape) 14.dp else 12.dp
     val gesturePadBottom = if (controlsShown && controlsPanelHeightPx > 0) {
         with(controlsDensity) { controlsPanelHeightPx.toDp() } + controlsPanelBottomPad
     } else 0.dp
@@ -2541,9 +2772,37 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
             }
         }
 
+        // 首次进播放页时系统旋转可能晚于第一帧；旋转完成前用黑底盖住竖屏旧 Loading，
+        // 避免用户看到“先竖屏转圈再横屏”。用户之后手动切回竖屏不再次触发。
+        var waitForInitialLandscape by remember(currentFile.fid) {
+            mutableStateOf(!isLandscape && !isInMultiWindowMode && activity?.isInPictureInPictureMode != true)
+        }
+        LaunchedEffect(isLandscape) {
+            if (isLandscape) waitForInitialLandscape = false
+        }
+        LaunchedEffect(currentFile.fid) {
+            if (waitForInitialLandscape) {
+                delay(900)
+                waitForInitialLandscape = false
+            }
+        }
+
         if (isBuffering || duration == 0L) {
             Box(modifier = Modifier.align(Alignment.Center).padding(16.dp), contentAlignment = Alignment.Center) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) { CircularProgressIndicator(color = Color.White, modifier = Modifier.size(36.dp)); Spacer(modifier = Modifier.height(12.dp)); AnimatedLoadingDots(color = Color.White, fontSize = 14.sp) }
+                if (isLandscape || !waitForInitialLandscape) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        CircularProgressIndicator(
+                            color = Color.White,
+                            modifier = Modifier.size(36.dp)
+                        )
+                        Spacer(modifier = Modifier.height(12.dp))
+                        AnimatedLoadingDots(
+                            color = Color.White,
+                            fontSize = 14.sp,
+                            text = "正在加载"
+                        )
+                    }
+                }
             }
         }
 
@@ -2647,7 +2906,14 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
         if (isLocked) {
             // 只保留左侧一个解锁按钮（点击解锁），不再左右各放一个
             if (showUnlockIcon) {
-                IconButton(onClick = { isLocked = false; showControls = true }, modifier = Modifier.align(Alignment.CenterStart).padding(32.dp)) { Icon(Icons.Default.Lock, contentDescription = "解锁", tint = Color.White, modifier = Modifier.size(24.dp)) }
+                IconButton(onClick = { isLocked = false; showControls = true }, modifier = Modifier.align(Alignment.CenterStart).padding(32.dp)) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_video_lock),
+                        contentDescription = "解锁",
+                        tint = Color.White,
+                        modifier = Modifier.size(24.dp)
+                    )
+                }
             }
             return@Box
         }
@@ -2699,9 +2965,9 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
         // 但此时不写 showControls，怕打断手势 —— 真正收起到 onDragEnd/onDragCancel 里做。
         AnimatedVisibility(visible = showControls && gestureType.isEmpty(), enter = fadeIn(), exit = fadeOut(tween(150)), modifier = Modifier.fillMaxSize()) {
             Box(modifier = Modifier.fillMaxSize()) {
-                Column(modifier = Modifier.align(Alignment.CenterStart).padding(start = 16.dp), verticalArrangement = Arrangement.spacedBy(30.dp)) {
+                Column(modifier = Modifier.align(Alignment.CenterStart).padding(start = 24.dp), verticalArrangement = Arrangement.spacedBy(30.dp)) {
                     Surface(color = Color.White.copy(alpha = 0.1f), shape = CircleShape, border = BorderStroke(1.dp, Color.White.copy(alpha = 0.2f))) {
-                        IconButton(onClick = { if (isLandscape) activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT else activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE }) { Icon(Icons.Default.ScreenRotation, contentDescription = "旋转屏幕", tint = Color.White) }
+                        IconButton(onClick = { if (isLandscape) activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT else activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE }) { Icon(painter = painterResource(R.drawable.ic_video_orientation), contentDescription = "旋转屏幕", tint = Color.White, modifier = Modifier.size(24.dp)) }
                     }
                     // 一起看入口：和旋转按钮同一套圆形样式，建房后按钮右上角挂人数/待审批角标
                     WatchPartyHud(
@@ -2710,7 +2976,7 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
                     )
                 }
 
-                Column(modifier = Modifier.align(Alignment.CenterEnd).padding(end = 16.dp), verticalArrangement = Arrangement.spacedBy(30.dp)) {
+                Column(modifier = Modifier.align(Alignment.CenterEnd).padding(end = 24.dp), verticalArrangement = Arrangement.spacedBy(30.dp)) {
                     Surface(color = Color.White.copy(alpha = 0.1f), shape = CircleShape, border = BorderStroke(1.dp, Color.White.copy(alpha = 0.2f))) {
                         IconButton(onClick = {
                             if (isInMultiWindowMode) return@IconButton
@@ -2727,26 +2993,84 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
                                     safeActivity.window.decorView.post { val success = safeActivity.enterPictureInPictureMode(paramsBuilder.build()); if (success) isInPip.value = true else playerToastMessage = "画中画启动失败，请检查系统权限是否已开启" }
                                 } catch (e: Exception) { playerToastMessage = "画中画启动异常：${e.message ?: "权限被系统拦截"}" }
                             } else playerToastMessage = "Android 8.0 及以上才支持画中画"
-                        }) { Icon(Icons.Default.PictureInPicture, null, tint = Color.White) }
+                        }) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_video_pip),
+                                contentDescription = "画中画",
+                                tint = Color.White,
+                                modifier = Modifier.size(25.dp)
+                            )
+                        }
                     }
-                    Surface(color = Color.White.copy(alpha = 0.1f), shape = CircleShape, border = BorderStroke(1.dp, Color.White.copy(alpha = 0.2f))) { IconButton(onClick = { isLocked = true; showControls = false; showUnlockIcon = true }) { Icon(Icons.Default.Lock, null, tint = Color.White) } }
+                    Surface(color = Color.White.copy(alpha = 0.1f), shape = CircleShape, border = BorderStroke(1.dp, Color.White.copy(alpha = 0.2f))) {
+                        IconButton(onClick = { isLocked = true; showControls = false; showUnlockIcon = true }) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_video_lock),
+                                contentDescription = "锁定",
+                                tint = Color.White,
+                                modifier = Modifier.size(25.dp)
+                            )
+                        }
+                    }
                 }
 
                 Row(modifier = Modifier.fillMaxWidth().background(Brush.verticalGradient(listOf(Color(0xAA000000), Color.Transparent))).then(if (!isLandscape) Modifier.statusBarsPadding() else Modifier).padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, null, tint = Color.White) }
+                    IconButton(onClick = onBack) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_video_back),
+                            contentDescription = "返回",
+                            tint = Color.White,
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
                     AppText(text = dynamicTitle, color = Color.White, maxLines = 1, modifier = Modifier.weight(1f).padding(start = 8.dp, end = 16.dp).basicMarquee())
                     if (isLandscape) { AppText(text = networkSpeed, color = Color.White, fontSize = 12.sp, modifier = Modifier.padding(end = 12.dp)); AppText(text = currentSystemTime, color = Color.White, fontSize = 12.sp, modifier = Modifier.padding(end = 12.dp)) }
                     if (resolution.isNotBlank()) AppText(text = resolution, color = Color.White, fontSize = 12.sp, modifier = Modifier.padding(end = 12.dp))
-                    IconButton(onClick = { showSettingsPanel = true }) { Icon(Icons.Default.Settings, contentDescription = "设置", tint = Color.White) }
+                    IconButton(onClick = { showSettingsPanel = true }) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_video_settings),
+                            contentDescription = "设置",
+                            tint = Color.White,
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
+                }
+
+                // 509 横屏沉浸材质：底部黑色渐变 scrim，替代原整块圆角卡片底色。
+                // 仅横屏启用；位于控制面板下层、不单独消费触摸，面板外点击/手势仍落到原手势层。
+                // 随外层 AnimatedVisibility(showControls) 一起淡入淡出，控制条隐藏时不会残留。
+                if (isLandscape) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .height(132.dp)
+                            .background(
+                                Brush.verticalGradient(
+                                    0f to Color.Transparent,
+                                    0.38f to Color(0x33000000),
+                                    0.72f to Color(0x99000000),
+                                    1f to Color(0xE6000000)
+                                )
+                            )
+                    )
                 }
 
                 // 底部控制面板。
-                // 1) onGloballyPositioned 上报实测高度，手势层底部让位按它算（消除写死高度造成的死区）；
-                // 2) 面板自身可点击=收起控制条（和点画面空白一致）；子控件（按钮/进度条/档位）先消费，不受影响。
-                // 面板尺寸＝方案 A：横向长度恢复原样（600dp / 90%），高度从 92dp 收到 82dp：
-                // 上下内边距 8→4、两行间距 4→2，进度条/上下集/播放键尺寸全部保持原样（不收小触摸目标）。
-                // 档位条、片头片尾点击、选集抽屉等交互逻辑一律未改动。
-                Box(modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = controlsPanelBottomPad).widthIn(max = if (isLandscape) 600.dp else 360.dp).fillMaxWidth(0.9f).background(Color(0xB31A1A1A), RoundedCornerShape(16.dp)).border(1.dp, Color.White.copy(alpha = 0.1f), RoundedCornerShape(16.dp)).onGloballyPositioned { controlsPanelHeightPx = it.size.height }.clickable(indication = null, interactionSource = remember { MutableInteractionSource() }) { showControls = false }.padding(horizontal = 12.dp, vertical = 4.dp)) {
+                // onGloballyPositioned 上报实测高度，手势层底部让位按它计算；面板空白点击可收起控制条。
+                // 510：横屏手机宽度铺满并保留 16dp 内容边距，大屏用 960dp 上限避免过度拉伸；竖屏尺寸保持原样。
+                Box(modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = controlsPanelBottomPad).widthIn(max = if (isLandscape) 960.dp else 360.dp).fillMaxWidth(if (isLandscape) 1f else 0.9f)
+                        // 509：横屏去掉卡片底色与描边（改由底部渐变承托）；竖屏完整保留原卡片材质。
+                        .then(
+                            if (isLandscape) {
+                                Modifier
+                            } else {
+                                Modifier
+                                    .background(Color(0xB31A1A1A), RoundedCornerShape(16.dp))
+                                    .border(1.dp, Color.White.copy(alpha = 0.1f), RoundedCornerShape(16.dp))
+                            }
+                        )
+                        .onGloballyPositioned { controlsPanelHeightPx = it.size.height }.clickable(indication = null, interactionSource = remember { MutableInteractionSource() }) { showControls = false }.padding(horizontal = if (isLandscape) 16.dp else 12.dp, vertical = if (isLandscape) 6.dp else 4.dp)) {
                     Column(modifier = Modifier.fillMaxWidth()) {
                         // 倍速直选条：点 1.0x 直接在控制条内展开，点一下目标档位就生效，不再走会被裁掉的浮层菜单
                         if (showSpeedMenu) {
@@ -2778,81 +3102,158 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
                             Spacer(modifier = Modifier.height(2.dp))
                         }
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            AppText(text = formatSmartTime(currentPosition), color = Color.White, fontSize = 12.sp)
+                            AppText(text = formatSmartTime(currentPosition), color = Color.White, fontSize = 12.sp, modifier = Modifier.padding(start = if (isLandscape) 13.dp else 6.dp))
                             var sliderWidth by remember { mutableStateOf(1f) }
                             val bufferedFraction = if (duration > 0) bufferedPosition.toFloat() / duration else 0f
                             val currentFraction = if (duration > 0) currentPosition.toFloat() / duration else 0f
+                            val sliderDensity = LocalDensity.current
+                            // 12dp 圆点半径为 6dp，轨道两端按半径内缩。
+                            val trackInset = 6.dp
+                            val trackInsetPx = with(sliderDensity) { trackInset.toPx() }
+                            fun fractionAtSliderX(x: Float): Float {
+                                val usableWidth = (sliderWidth - trackInsetPx * 2f).coerceAtLeast(1f)
+                                return ((x - trackInsetPx) / usableWidth).coerceIn(0f, 1f)
+                            }
                             Box(modifier = Modifier.weight(1f).padding(horizontal = 8.dp).height(32.dp).onSizeChanged { sliderWidth = it.width.toFloat() }
                                 .pointerInput(duration) {
                                     detectTapGestures(
-                                        onPress = { offset -> if (duration > 0) { isDraggingSeekBar = true; seekWasPlaying = exoPlayer.isPlaying; dragStartPosition = exoPlayer.currentPosition; val target = (offset.x / sliderWidth).coerceIn(0f, 1f); currentPosition = (target * duration).toLong(); seekDeltaMillis = currentPosition - dragStartPosition } },
-                                        onTap = { offset -> if (duration > 0) { val target = (offset.x / sliderWidth).coerceIn(0f, 1f); val finalPos = (target * duration).toLong(); if (abs(finalPos - exoPlayer.currentPosition) > 1000L) { seekWasPlaying = exoPlayer.isPlaying; exoPlayer.seekTo(finalPos); lastSeekAt = System.currentTimeMillis(); if (partyState.active && partyState.isHost && WatchPartySession.peersNeedReady(currentFile.fid).isNotEmpty()) stagePartyPlayback() else pushLocalAction(pausedOverride = !seekWasPlaying) }; isDraggingSeekBar = false } }
+                                        onPress = { offset -> if (duration > 0) { isDraggingSeekBar = true; seekWasPlaying = exoPlayer.isPlaying; dragStartPosition = exoPlayer.currentPosition; val target = fractionAtSliderX(offset.x); currentPosition = (target * duration).toLong(); seekDeltaMillis = currentPosition - dragStartPosition } },
+                                        onTap = { offset -> if (duration > 0) { val target = fractionAtSliderX(offset.x); val finalPos = (target * duration).toLong(); if (abs(finalPos - exoPlayer.currentPosition) > 1000L) { seekWasPlaying = exoPlayer.isPlaying; exoPlayer.seekTo(finalPos); lastSeekAt = System.currentTimeMillis(); if (partyState.active && partyState.isHost && WatchPartySession.peersNeedReady(currentFile.fid).isNotEmpty()) stagePartyPlayback() else pushLocalAction(pausedOverride = !seekWasPlaying) }; isDraggingSeekBar = false } }
                                     )
                                 }.pointerInput(duration) {
                                     detectDragGestures(
-                                        onDragStart = { offset -> if (duration > 0) { isDraggingSeekBar = true; seekWasPlaying = exoPlayer.isPlaying; dragStartPosition = exoPlayer.currentPosition; val target = (offset.x / sliderWidth).coerceIn(0f, 1f); currentPosition = (target * duration).toLong(); seekDeltaMillis = currentPosition - dragStartPosition } },
-                                        onDrag = { change, _ -> change.consume(); if (duration > 0) { val target = (change.position.x / sliderWidth).coerceIn(0f, 1f); currentPosition = (target * duration).toLong(); seekDeltaMillis = currentPosition - dragStartPosition } },
+                                        onDragStart = { offset -> if (duration > 0) { isDraggingSeekBar = true; seekWasPlaying = exoPlayer.isPlaying; dragStartPosition = exoPlayer.currentPosition; val target = fractionAtSliderX(offset.x); currentPosition = (target * duration).toLong(); seekDeltaMillis = currentPosition - dragStartPosition } },
+                                        onDrag = { change, _ -> change.consume(); if (duration > 0) { val target = fractionAtSliderX(change.position.x); currentPosition = (target * duration).toLong(); seekDeltaMillis = currentPosition - dragStartPosition } },
                                         onDragEnd = { isDraggingSeekBar = false; if (abs(currentPosition - dragStartPosition) > 1000L) { exoPlayer.seekTo(currentPosition); lastSeekAt = System.currentTimeMillis(); saveProgressPoint(currentFile.fid, currentPosition); haptic.performHapticFeedback(HapticFeedbackType.LongPress); if (partyState.active && partyState.isHost && WatchPartySession.peersNeedReady(currentFile.fid).isNotEmpty()) stagePartyPlayback() else { if (seekWasPlaying) exoPlayer.play(); pushLocalAction(pausedOverride = !seekWasPlaying) } } else currentPosition = dragStartPosition },
                                         onDragCancel = { isDraggingSeekBar = false }
                                     )
                                 }, contentAlignment = Alignment.Center
                             ) {
                                 Canvas(modifier = Modifier.fillMaxWidth().height(12.dp)) {
-                                    val progressY = size.height / 2f; val trackHeight = 3.dp.toPx(); val thumbRadius = 6.dp.toPx(); val maxWidth = size.width - thumbRadius * 2
-                                    drawLine(color = Color.White.copy(alpha = 0.2f), start = Offset(thumbRadius, progressY), end = Offset(size.width - thumbRadius, progressY), strokeWidth = trackHeight, cap = androidx.compose.ui.graphics.StrokeCap.Round)
-                                    if (bufferedFraction > 0) drawLine(color = Color.White.copy(alpha = 0.5f), start = Offset(thumbRadius, progressY), end = Offset(thumbRadius + maxWidth * bufferedFraction.coerceIn(0f, 1f), progressY), strokeWidth = trackHeight, cap = androidx.compose.ui.graphics.StrokeCap.Round)
-                                    if (currentFraction > 0) drawLine(color = Color.White, start = Offset(thumbRadius, progressY), end = Offset(thumbRadius + maxWidth * currentFraction.coerceIn(0f, 1f), progressY), strokeWidth = trackHeight, cap = androidx.compose.ui.graphics.StrokeCap.Round)
-                                    drawCircle(color = Color.White, radius = thumbRadius, center = Offset(thumbRadius + maxWidth * currentFraction.coerceIn(0f, 1f), progressY))
+                                    val progressY = size.height / 2f
+                                    val trackHeight = 3.dp.toPx()
+                                    val edgeInset = trackInset.toPx()
+                                    val maxWidth = size.width - edgeInset * 2f
+                                    drawLine(color = Color.White.copy(alpha = 0.2f), start = Offset(edgeInset, progressY), end = Offset(size.width - edgeInset, progressY), strokeWidth = trackHeight, cap = StrokeCap.Round)
+                                    if (bufferedFraction > 0) drawLine(color = Color.White.copy(alpha = 0.5f), start = Offset(edgeInset, progressY), end = Offset(edgeInset + maxWidth * bufferedFraction.coerceIn(0f, 1f), progressY), strokeWidth = trackHeight, cap = StrokeCap.Round)
+                                    if (currentFraction > 0) drawLine(color = Color.White, start = Offset(edgeInset, progressY), end = Offset(edgeInset + maxWidth * currentFraction.coerceIn(0f, 1f), progressY), strokeWidth = trackHeight, cap = StrokeCap.Round)
+                                    drawCircle(
+                                        color = Color.White,
+                                        radius = 6.dp.toPx(),
+                                        center = Offset(edgeInset + maxWidth * currentFraction.coerceIn(0f, 1f), progressY)
+                                    )
                                 }
                             }
-                            AppText(text = formatSmartTime(duration), color = Color.White, fontSize = 12.sp)
+                            AppText(text = formatSmartTime(duration), color = Color.White, fontSize = 12.sp, modifier = Modifier.padding(end = 8.dp))
                         }
                         Spacer(modifier = Modifier.height(2.dp))
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                            Text(text = "${playbackSpeed}x", color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(8.dp).combinedClickable(
-                                onClick = { showSpeedMenu = !showSpeedMenu },
-                                onLongClick = {
-                                    // 长按秒回 1.0，不看菜单也能恢复
-                                    playbackSpeed = 1.0f
-                                    exoPlayer.setPlaybackParameters(PlaybackParameters(1.0f, 1.0f))
-                                    pushLocalAction()
-                                    showSpeedMenu = false
-                                    playerToastMessage = "已恢复 1.0x"
+                        if (isLandscape) {
+                            // 509 横屏改版（对齐爱优腾）：左下＝暂停/下一集，右下＝倍速/选集；
+                            // 移除横屏“上一集”（回上一集走选集列表）；片头片尾手动标记移入右上角播放设置面板。
+                            // 画中画/媒体通知/耳机的上一集（CONTROL_PREV、RemoteAction）不在此 UI，保持不变。
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    IconButton(onClick = { togglePlayPause(); pushLocalAction() }, modifier = Modifier.size(40.dp)) {
+                                        Icon(
+                                            painter = painterResource(if (isPlaying) R.drawable.ic_video_pause else R.drawable.ic_video_play),
+                                            contentDescription = if (isPlaying) "暂停" else "播放",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(28.dp)
+                                        )
+                                    }
+                                    IconButton(onClick = { val videos = sortedVideos; val idx = videos.indexOfFirst { it.fid == currentFile.fid }; if (idx != -1 && idx < videos.size - 1) viewModel.playVideo(context, latestSeries, videos[idx + 1]) }, modifier = Modifier.size(36.dp)) {
+                                        Icon(
+                                            painter = painterResource(R.drawable.ic_video_next),
+                                            contentDescription = "下一集",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(24.dp)
+                                        )
+                                    }
                                 }
-                            ))
-                            Row(modifier = Modifier.weight(1f), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
-                                if (isLandscape) AppText(text = if (introEndMs > 0) formatIntroOutro((introEndMs / 1000L).toInt()) else "片头", color = Color.White, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp).combinedClickable(
-                                    onClick = {
-                                        if (currentPosition > 0L) {
-                                            introEndMs = currentPosition
-                                            viewModel.saveSeasonIntroOutro(latestSeries.title, season, introEndMs, outroStartMs)
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(text = formatVideoSpeedLabel(playbackSpeed), color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(8.dp).combinedClickable(
+                                        onClick = { showSpeedMenu = !showSpeedMenu },
+                                        onLongClick = {
+                                            // 长按秒回 1.0，不看菜单也能恢复
+                                            playbackSpeed = 1.0f
+                                            exoPlayer.setPlaybackParameters(PlaybackParameters(1.0f, 1.0f))
+                                            pushLocalAction()
+                                            showSpeedMenu = false
+                                            playerToastMessage = "已恢复 1.0x"
                                         }
-                                    },
-                                    onLongClick = {
-                                        // 清空只清「当前剧当前季」的片头，片尾原样保留
-                                        viewModel.clearSeasonIntroOutro(latestSeries.title, season, clearIntro = true)
-                                        introEndMs = 0L
-                                    }
-                                ))
-                                IconButton(onClick = { val videos = sortedVideos; val idx = videos.indexOfFirst { it.fid == currentFile.fid }; if (idx > 0) viewModel.playVideo(context, latestSeries, videos[idx - 1]) }, modifier = Modifier.size(36.dp)) { Icon(Icons.Default.SkipPrevious, null, tint = Color.White, modifier = Modifier.size(24.dp)) }
-                                IconButton(onClick = { togglePlayPause(); pushLocalAction() }, modifier = Modifier.size(40.dp)) { Icon(if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow, null, tint = Color.White, modifier = Modifier.size(28.dp)) }
-                                IconButton(onClick = { val videos = sortedVideos; val idx = videos.indexOfFirst { it.fid == currentFile.fid }; if (idx != -1 && idx < videos.size - 1) viewModel.playVideo(context, latestSeries, videos[idx + 1]) }, modifier = Modifier.size(36.dp)) { Icon(Icons.Default.SkipNext, null, tint = Color.White, modifier = Modifier.size(24.dp)) }
-                                if (isLandscape) AppText(text = if (outroStartMs > 0 && duration > outroStartMs) formatIntroOutro(((duration - outroStartMs) / 1000L).toInt()) else "片尾", color = Color.White, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp).combinedClickable(
-                                    onClick = {
-                                        if (duration > 0 && currentPosition in 1 until duration) {
-                                            outroStartMs = currentPosition
-                                            viewModel.saveSeasonIntroOutro(latestSeries.title, season, introEndMs, outroStartMs)
-                                            warnedFid = null
-                                        }
-                                    },
-                                    onLongClick = {
-                                        // 清空只清「当前剧当前季」的片尾，片头原样保留
-                                        viewModel.clearSeasonIntroOutro(latestSeries.title, season, clearIntro = false)
-                                        outroStartMs = 0L; warnedFid = null
-                                    }
-                                ))
+                                    ))
+                                    AppText(text = "选集", color = Color.White, modifier = Modifier.padding(8.dp).clickable { showEpisodeDrawer = true })
+                                }
                             }
-                            if (isLandscape) AppText(text = "选集", color = Color.White, modifier = Modifier.padding(8.dp).clickable { showEpisodeDrawer = true }) else Spacer(modifier = Modifier.width(32.dp))
+                        } else {
+                            // 竖屏保持 508 原布局与交互不变（含上一集；片头/片尾/选集原本就仅横屏显示）。
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                Text(text = formatVideoSpeedLabel(playbackSpeed), color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(8.dp).combinedClickable(
+                                    onClick = { showSpeedMenu = !showSpeedMenu },
+                                    onLongClick = {
+                                        // 长按秒回 1.0，不看菜单也能恢复
+                                        playbackSpeed = 1.0f
+                                        exoPlayer.setPlaybackParameters(PlaybackParameters(1.0f, 1.0f))
+                                        pushLocalAction()
+                                        showSpeedMenu = false
+                                        playerToastMessage = "已恢复 1.0x"
+                                    }
+                                ))
+                                Row(modifier = Modifier.weight(1f), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
+                                    if (isLandscape) AppText(text = if (introEndMs > 0) formatIntroOutro((introEndMs / 1000L).toInt()) else "片头", color = Color.White, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp).combinedClickable(
+                                        onClick = {
+                                            if (currentPosition > 0L) {
+                                                introEndMs = currentPosition
+                                                viewModel.saveSeasonIntroOutro(latestSeries.title, season, introEndMs, outroStartMs)
+                                            }
+                                        },
+                                        onLongClick = {
+                                            // 清空只清「当前剧当前季」的片头，片尾原样保留
+                                            viewModel.clearSeasonIntroOutro(latestSeries.title, season, clearIntro = true)
+                                            introEndMs = 0L
+                                        }
+                                    ))
+                                    IconButton(onClick = { val videos = sortedVideos; val idx = videos.indexOfFirst { it.fid == currentFile.fid }; if (idx > 0) viewModel.playVideo(context, latestSeries, videos[idx - 1]) }, modifier = Modifier.size(36.dp)) {
+                                        Icon(
+                                            painter = painterResource(R.drawable.ic_video_previous),
+                                            contentDescription = "上一集",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(24.dp)
+                                        )
+                                    }
+                                    IconButton(onClick = { togglePlayPause(); pushLocalAction() }, modifier = Modifier.size(40.dp)) {
+                                        Icon(
+                                            painter = painterResource(if (isPlaying) R.drawable.ic_video_pause else R.drawable.ic_video_play),
+                                            contentDescription = if (isPlaying) "暂停" else "播放",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(28.dp)
+                                        )
+                                    }
+                                    IconButton(onClick = { val videos = sortedVideos; val idx = videos.indexOfFirst { it.fid == currentFile.fid }; if (idx != -1 && idx < videos.size - 1) viewModel.playVideo(context, latestSeries, videos[idx + 1]) }, modifier = Modifier.size(36.dp)) {
+                                        Icon(
+                                            painter = painterResource(R.drawable.ic_video_next),
+                                            contentDescription = "下一集",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(24.dp)
+                                        )
+                                    }
+                                    if (isLandscape) AppText(text = if (outroStartMs > 0 && duration > outroStartMs) formatIntroOutro(((duration - outroStartMs) / 1000L).toInt()) else "片尾", color = Color.White, fontSize = 12.sp, modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp).combinedClickable(
+                                        onClick = {
+                                            if (duration > 0 && currentPosition in 1 until duration) {
+                                                outroStartMs = currentPosition
+                                                viewModel.saveSeasonIntroOutro(latestSeries.title, season, introEndMs, outroStartMs)
+                                                warnedFid = null
+                                            }
+                                        },
+                                        onLongClick = {
+                                            // 清空只清「当前剧当前季」的片尾，片头原样保留
+                                            viewModel.clearSeasonIntroOutro(latestSeries.title, season, clearIntro = false)
+                                            outroStartMs = 0L; warnedFid = null
+                                        }
+                                    ))
+                                }
+                                if (isLandscape) AppText(text = "选集", color = Color.White, modifier = Modifier.padding(8.dp).clickable { showEpisodeDrawer = true }) else Spacer(modifier = Modifier.width(32.dp))
+                            }
                         }
                     }
                 }
@@ -2866,7 +3267,17 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
             AnimatedVisibility(visible = showEpisodeDrawer, enter = slideInHorizontally(initialOffsetX = { it }, animationSpec = tween(300)), exit = slideOutHorizontally(targetOffsetX = { it }, animationSpec = tween(300)), modifier = Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(280.dp)) {
                 Surface(color = Color(0xEE1A1A1A), modifier = Modifier.fillMaxSize()) {
                     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) { AppText("选集", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold); IconButton(onClick = { showEpisodeDrawer = false }) { Icon(Icons.Default.Close, null, tint = Color.White) } }
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        AppText("选集", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                        IconButton(onClick = { showEpisodeDrawer = false }) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_video_close),
+                                contentDescription = "关闭",
+                                tint = Color.White,
+                                modifier = Modifier.size(24.dp)
+                            )
+                        }
+                    }
                         Spacer(modifier = Modifier.height(16.dp))
                         LazyColumn(state = episodeListState) {
                             items(sortedVideos) { file ->
@@ -2885,12 +3296,125 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
         }
 
         if (showSettingsPanel) {
-            Box(modifier = Modifier.fillMaxSize().clickable(indication = null, interactionSource = remember { MutableInteractionSource() }) { showSettingsPanel = false })
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.45f))
+                    .clickable(indication = null, interactionSource = remember { MutableInteractionSource() }) { showSettingsPanel = false }
+            )
             AnimatedVisibility(visible = showSettingsPanel, enter = slideInHorizontally(initialOffsetX = { it }, animationSpec = tween(300)), exit = slideOutHorizontally(targetOffsetX = { it }, animationSpec = tween(300)), modifier = Modifier.align(Alignment.CenterEnd).fillMaxHeight().width(280.dp)) {
-                Surface(color = Color(0xEE1A1A1A), modifier = Modifier.fillMaxSize()) {
+                Surface(color = Color(0xFF151515), modifier = Modifier.fillMaxSize()) {
                     Column(modifier = Modifier.fillMaxSize().padding(16.dp).verticalScroll(rememberScrollState())) {
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) { AppText("播放设置", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold); IconButton(onClick = { showSettingsPanel = false }) { Icon(Icons.Default.Close, null, tint = Color.White) } }
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                        AppText("播放设置", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                        IconButton(onClick = { showSettingsPanel = false }) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_video_close),
+                                contentDescription = "关闭",
+                                tint = Color.White,
+                                modifier = Modifier.size(24.dp)
+                            )
+                        }
+                    }
                         Spacer(modifier = Modifier.height(16.dp))
+
+                        // 510：片头片尾合并为紧凑卡；整行点击标记、整行长按清除，仅横屏使用。
+                        if (isLandscape) {
+                            AppText("片头片尾", color = Color.Gray, fontSize = 14.sp)
+                            Spacer(modifier = Modifier.height(8.dp))
+
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(Color.White.copy(alpha = 0.06f))
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .combinedClickable(
+                                            onClick = {
+                                                if (currentPosition > 0L) {
+                                                    introEndMs = currentPosition
+                                                    viewModel.saveSeasonIntroOutro(latestSeries.title, season, introEndMs, outroStartMs)
+                                                }
+                                            },
+                                            onLongClick = {
+                                                viewModel.clearSeasonIntroOutro(latestSeries.title, season, clearIntro = true)
+                                                introEndMs = 0L
+                                            }
+                                        )
+                                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        AppText("片头", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                                        AppText(
+                                            text = if (introEndMs > 0L)
+                                                "时长 ${formatIntroOutro((introEndMs / 1000L).toInt())} · 点击更新，长按清除"
+                                            else "点击标记当前位置，长按清除",
+                                            color = Color(0xFF8A8F99),
+                                            fontSize = 10.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    AppText(
+                                        text = if (introEndMs > 0L) formatSmartTime(introEndMs) else "未设置",
+                                        color = Color.Gray,
+                                        fontSize = 12.sp
+                                    )
+                                }
+
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(1.dp)
+                                        .background(Color.White.copy(alpha = 0.07f))
+                                )
+
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .combinedClickable(
+                                            onClick = {
+                                                if (duration > 0 && currentPosition in 1 until duration) {
+                                                    outroStartMs = currentPosition
+                                                    viewModel.saveSeasonIntroOutro(latestSeries.title, season, introEndMs, outroStartMs)
+                                                    warnedFid = null
+                                                }
+                                            },
+                                            onLongClick = {
+                                                viewModel.clearSeasonIntroOutro(latestSeries.title, season, clearIntro = false)
+                                                outroStartMs = 0L
+                                                warnedFid = null
+                                            }
+                                        )
+                                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        AppText("片尾", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                                        AppText(
+                                            text = if (outroStartMs > 0L && duration > outroStartMs)
+                                                "剩余 ${formatIntroOutro(((duration - outroStartMs) / 1000L).toInt())} · 点击更新，长按清除"
+                                            else "点击标记当前位置，长按清除",
+                                            color = Color(0xFF8A8F99),
+                                            fontSize = 10.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    AppText(
+                                        text = if (outroStartMs > 0L && duration > outroStartMs) formatSmartTime(outroStartMs) else "未设置",
+                                        color = Color.Gray,
+                                        fontSize = 12.sp
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(16.dp))
+                        }
+
                         Spacer(modifier = Modifier.height(8.dp)); AppText("音频轨道", color = Color.Gray, fontSize = 14.sp)
                         audioTracks.forEachIndexed { index, trackGroup -> val format = trackGroup.getTrackFormat(0); val rawLabel = format.label ?: format.language ?: "音轨 ${index + 1}"; val ch = format.channelCount; val kind = when { ch >= 6 -> "环绕"; ch == 2 -> "立体声"; ch == 1 -> "单声道"; ch > 2 -> "${ch}声道"; else -> "" }; val label = if (kind.isBlank()) rawLabel else "$rawLabel · $kind"; val isSelected = remember(trackSelectionVersion, audioTracks) { trackGroup.isTrackSelected(0) }; Row(modifier = Modifier.fillMaxWidth().clickable { userPickedAudio = true; exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters.buildUpon().setOverrideForType(TrackSelectionOverride(trackGroup.mediaTrackGroup, 0)).build(); trackSelectionVersion++; playerToastMessage = "已切换至 $rawLabel" }.padding(vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) { AppText(label, color = if (isSelected) Color.White else Color.Gray, fontSize = 15.sp, modifier = Modifier.weight(1f)) } }
                         Spacer(modifier = Modifier.height(16.dp)); AppText("字幕轨道", color = Color.Gray, fontSize = 14.sp)
@@ -2898,6 +3422,10 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
                     }
                 }
             }
+        }
+
+        if (waitForInitialLandscape) {
+            Box(modifier = Modifier.fillMaxSize().background(Color.Black))
         }
     }
 }
@@ -2927,6 +3455,36 @@ private fun formatDeltaTime(seconds: Long): String {
     return buildString { if (h > 0) append("${h}h"); if (m > 0) append("${m}m"); if (s > 0 || (h == 0L && m == 0L)) append("${s}s") }
 }
 
+private fun buildVideoMediaMetadata(
+    title: String,
+    artworkUrl: String?,
+    artworkBytes: ByteArray?
+): MediaMetadata {
+    val builder = MediaMetadata.Builder().setTitle(title)
+    if (!artworkUrl.isNullOrBlank()) {
+        builder.setArtworkUri(android.net.Uri.parse(artworkUrl))
+    }
+    if (artworkBytes != null) {
+        builder.setArtworkData(artworkBytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+    }
+    return builder.build()
+}
+
+private fun formatVideoSpeedLabel(speed: Float): String {
+    if (abs(speed - 1f) < 0.01f) return "倍数"
+    val hundredths = (speed * 100).roundToInt()
+    return if (hundredths % 100 == 0) {
+        "${hundredths / 100}X"
+    } else {
+        val integerPart = hundredths / 100
+        val fractionPart = (hundredths % 100)
+            .toString()
+            .padStart(2, '0')
+            .trimEnd('0')
+        "${integerPart}.$fractionPart"
+    }
+}
+
 private fun formatIntroOutro(seconds: Int): String {
     if (seconds <= 0) return "0秒"
     val h = seconds / 3600; val m = (seconds % 3600) / 60; val s = seconds % 60
@@ -2944,7 +3502,7 @@ private fun Context.findActivity(): Activity? {
 fun SeriesPosterCard(series: MediaSeries, isScraping: Boolean = false, onClick: () -> Unit, onLongClick: () -> Unit) {
     Column(modifier = Modifier.width(110.dp).combinedClickable(onClick = onClick, onLongClick = onLongClick)) {
         Box(modifier = Modifier.fillMaxWidth().aspectRatio(2f / 3f).clip(RoundedCornerShape(8.dp)).background(Color(0xFFE0E0E0)), contentAlignment = Alignment.Center) {
-            if (series.posterUrl != null) AsyncImage(model = series.posterUrl, contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+            if (series.posterUrl != null) AsyncImage(imageLoader = VideoImageCache.imageLoader, model = series.posterUrl, contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
             else {
                 if (isScraping) Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { CircularProgressIndicator(color = Color.Gray, modifier = Modifier.size(24.dp), strokeWidth = 2.dp) }
                 else AppText("长按修正", color = Color.Gray, style = MaterialTheme.typography.bodySmall)
@@ -2974,6 +3532,16 @@ fun MediaDetailScreen(
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
 
     var showAllEpisodesDialog by remember { mutableStateOf(false) }
+    // 离线下载：长按某集弹出的菜单、以及本剧的下载管理页
+    var episodeMenuFile by remember { mutableStateOf<QuarkFile?>(null) }
+    var showDownloadsPage by remember { mutableStateOf(false) }
+    // 「全部剧集」：默认纯浏览，点「多选」才进选择态；还能跳到第 N 集
+    var allEpisodesSelecting by remember { mutableStateOf(false) }
+    val allEpisodesPicked = remember { mutableStateListOf<String>() }
+    val offlineItems by io.legado.app.ui.main.video.offline.VideoOffline.items.collectAsStateWithLifecycle()
+    val offlineDoneOfSeries = remember(offlineItems, series.title) {
+        offlineItems.filter { it.seriesTitle == series.title && it.status == io.legado.app.ui.main.video.offline.OfflineEpisode.Status.DONE }
+    }
 
     DisposableEffect(Unit) {
         val window = activity?.window
@@ -3042,7 +3610,7 @@ fun MediaDetailScreen(
             Box(modifier = Modifier.fillMaxWidth().height(350.dp)) {
                 val bgUrl = series.backdropUrl ?: series.posterUrl
                 if (bgUrl != null) {
-                    AsyncImage(model = bgUrl, contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+                    AsyncImage(imageLoader = VideoImageCache.imageLoader, model = bgUrl, contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
                     Box(modifier = Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color.Transparent, Color.White), startY = 200f, endY = 900f)))
                 } else Box(modifier = Modifier.fillMaxSize().background(Color.LightGray))
                 Row(modifier = Modifier.fillMaxWidth().statusBarsPadding().padding(8.dp), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -3090,14 +3658,37 @@ fun MediaDetailScreen(
                         // 两者都没有才保留灰底+播放箭头。
                         val isSingleVideo = series.videos.size == 1 || series.category == "电影"
                         val coverUrl = if (isSingleVideo) (series.backdropUrl ?: series.posterUrl) else stillUrl
-                        Column(modifier = Modifier.width(160.dp).clickable { onPlay(series, file) }) {
+                        Column(modifier = Modifier.width(160.dp).combinedClickable(onClick = { onPlay(series, file) }, onLongClick = { episodeMenuFile = file })) {
                             Box(modifier = Modifier.fillMaxWidth().aspectRatio(16f / 9f).clip(RoundedCornerShape(8.dp)).background(Color(0xFFE0E0E0)), contentAlignment = Alignment.Center) {
-                                if (coverUrl != null) AsyncImage(model = coverUrl, contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop) else Icon(Icons.Default.PlayArrow, null, tint = Color.White)
+                                if (coverUrl != null) AsyncImage(imageLoader = VideoImageCache.imageLoader, model = coverUrl, contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop) else Icon(Icons.Default.PlayArrow, null, tint = Color.White)
                             }
                             AppText(text = label, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 4.dp), fontWeight = FontWeight.Bold)
                         }
                     }
                 }
+            }
+        }
+        item {
+            Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    AppText(text = "离线观看", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                    AppText(
+                        text = "管理 >",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color.Gray,
+                        modifier = Modifier.clickable { showDownloadsPage = true }.padding(4.dp),
+                    )
+                }
+                AppText(
+                    text = if (offlineDoneOfSeries.isEmpty()) {
+                        "还没下载。长按上面某一集，可以只下这一集，或者下整季"
+                    } else {
+                        "已下载 ${offlineDoneOfSeries.size} 集 · ${io.legado.app.ui.main.video.offline.VideoOffline.formatSize(offlineDoneOfSeries.sumOf { it.doneBytes })}"
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (offlineDoneOfSeries.isEmpty()) Color(0xFF999999) else Color(0xFF444444),
+                    modifier = Modifier.padding(top = 4.dp),
+                )
             }
         }
         if (relatedSeries.isNotEmpty()) {
@@ -3107,7 +3698,7 @@ fun MediaDetailScreen(
                     items(relatedSeries) { relSeries ->
                         Column(modifier = Modifier.width(110.dp).clickable { onSelectSeries(relSeries) }) {
                             Box(modifier = Modifier.fillMaxWidth().aspectRatio(2f / 3f).clip(RoundedCornerShape(8.dp)).background(Color(0xFFE0E0E0)), contentAlignment = Alignment.Center) {
-                                if (relSeries.posterUrl != null) AsyncImage(model = relSeries.posterUrl, contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop) else AppText("无海报", color = Color.Gray, style = MaterialTheme.typography.bodySmall)
+                                if (relSeries.posterUrl != null) AsyncImage(imageLoader = VideoImageCache.imageLoader, model = relSeries.posterUrl, contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop) else AppText("无海报", color = Color.Gray, style = MaterialTheme.typography.bodySmall)
                                 if (relSeries.rating != null) AppText(text = relSeries.rating, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.ExtraBold, style = TextStyle(shadow = Shadow(color = Color.Black, offset = Offset(1f, 1f), blurRadius = 3f)), modifier = Modifier.align(Alignment.BottomEnd).padding(6.dp))
                             }
                             AppText(text = relSeries.title, maxLines = 1, modifier = Modifier.padding(top = 4.dp).basicMarquee(), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold)
@@ -3134,13 +3725,108 @@ fun MediaDetailScreen(
         }
     }
 
+    // 长按某一集：从这集播放 / 只下这一集 / 下本季剩余 / 已下载的可以删掉这一集
+    episodeMenuFile?.let { file ->
+        val epNo = viewModel.extractEpisodeNumber(file.name, file.parsedInfo?.episode).takeIf { it > 0 }
+        val season = file.parsedInfo?.season ?: 1
+        val tmdb = if (epNo != null) resolveEpisodeTitleOf(series, season, epNo) else null
+        val cleanTmdb = tmdb?.replace(Regex("^\\s*第\\s*\\d+\\s*集\\s*"), "")?.trim()
+        val menuLabel = if (epNo != null && series.category != "电影" && series.videos.size > 1) {
+            "第${epNo}集" + if (!cleanTmdb.isNullOrBlank()) " $cleanTmdb" else ""
+        } else file.name.substringBeforeLast(".")
+        val labelOf: (QuarkFile) -> String = { f ->
+            val e = viewModel.extractEpisodeNumber(f.name, f.parsedInfo?.episode).takeIf { it > 0 }
+            val s = f.parsedInfo?.season ?: 1
+            val t = if (e != null) resolveEpisodeTitleOf(series, s, e) else null
+            val c = t?.replace(Regex("^\\s*第\\s*\\d+\\s*集\\s*"), "")?.trim()
+            if (e != null && series.category != "电影" && series.videos.size > 1) {
+                "第${e}集" + if (!c.isNullOrBlank()) " $c" else ""
+            } else f.name.substringBeforeLast(".")
+        }
+        val remainFiles = currentSeasonVideos.dropWhile { it.fid != file.fid }
+        val remainCount = remainFiles.count { VideoOffline.find(it.fid)?.status != OfflineEpisode.Status.DONE }
+        val thisDone = VideoOffline.find(file.fid)?.status == OfflineEpisode.Status.DONE
+        val startDownload: (List<QuarkFile>) -> Unit = { files ->
+            // 只在移动数据时提醒一次，同一集不重复弹（Toast 自己 2 秒就淡出）
+            if (VideoOffline.isMobileNetwork() && mobileHintShown.add(file.fid)) {
+                val sizeText = if (file.size > 0) "本集约 ${VideoOffline.formatSize(file.size)}" else "大小未知"
+                Toast.makeText(context, "正在使用移动数据，$sizeText", Toast.LENGTH_SHORT).show()
+            }
+            VideoOffline.enqueue(series, files, labelOf)
+            Toast.makeText(context, if (files.size > 1) "已加入下载队列（${files.size} 集）" else "已加入下载队列", Toast.LENGTH_SHORT).show()
+        }
+        AlertDialog(
+            onDismissRequest = { episodeMenuFile = null },
+            title = { AppText(menuLabel, fontWeight = FontWeight.Bold) },
+            text = {
+                Column {
+                    EpisodeMenuItem("从这集播放") { episodeMenuFile = null; onPlay(series, file) }
+                    if (!thisDone) {
+                        EpisodeMenuItem("只下载这一集") { episodeMenuFile = null; startDownload(listOf(file)) }
+                        if (remainCount > 0) {
+                            EpisodeMenuItem("下载本季剩余 ${remainCount} 集") {
+                                episodeMenuFile = null
+                                startDownload(remainFiles)
+                            }
+                        }
+                    } else {
+                        EpisodeMenuItem("这一集已下载，可以离线看") { episodeMenuFile = null; onPlay(series, file) }
+                        EpisodeMenuItem("删除这一集的下载", Color(0xFFD32F2F)) {
+                            episodeMenuFile = null
+                            if (!VideoOffline.removeOne(file.fid)) {
+                                Toast.makeText(context, "正在播放，返回后删除", Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { episodeMenuFile = null }) { AppText("取消", color = Color.Gray) }
+            },
+        )
+    }
+
+    if (showDownloadsPage) {
+        Dialog(
+            onDismissRequest = { showDownloadsPage = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+        ) {
+            io.legado.app.ui.main.video.offline.VideoDownloadsScreen(
+                seriesTitle = series.title,
+                onBack = { showDownloadsPage = false },
+            )
+        }
+    }
+
     if (showAllEpisodesDialog) {
-        Dialog(onDismissRequest = { showAllEpisodesDialog = false }) {
+        Dialog(onDismissRequest = {
+            showAllEpisodesDialog = false
+            allEpisodesSelecting = false
+            allEpisodesPicked.clear()
+        }) {
             Surface(shape = RoundedCornerShape(24.dp), color = Color.White, modifier = Modifier.fillMaxWidth().heightIn(max = 600.dp).navigationBarsPadding()) {
                 Column(modifier = Modifier.padding(20.dp)) {
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         AppText("全部剧集 (${currentSeasonVideos.size})", color = Color(0xFF1A1A1A), fontWeight = FontWeight.Bold, fontSize = 18.sp)
-                        IconButton(onClick = { showAllEpisodesDialog = false }) { Icon(Icons.Default.Close, contentDescription = "关闭", tint = Color(0xFF999999)) }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            // 默认纯浏览，不显示多选按钮；长按某一集才进入选择态，此时出现「完成」退出
+                            if (allEpisodesSelecting) {
+                                AppText(
+                                    text = "完成",
+                                    color = Color(0xFF333333),
+                                    fontSize = 14.sp,
+                                    modifier = Modifier.clickable {
+                                        allEpisodesSelecting = false
+                                        allEpisodesPicked.clear()
+                                    }.padding(8.dp),
+                                )
+                            }
+                            IconButton(onClick = {
+                                showAllEpisodesDialog = false
+                                allEpisodesSelecting = false
+                                allEpisodesPicked.clear()
+                            }) { Icon(Icons.Default.Close, contentDescription = "关闭", tint = Color(0xFF999999)) }
+                        }
                     }
 
                     val allEpisodesGridState = rememberLazyGridState()
@@ -3162,10 +3848,92 @@ fun MediaDetailScreen(
                             val e = viewModel.extractEpisodeNumber(file.name, file.parsedInfo?.episode).takeIf { it > 0 }
                             val label = if (e != null && series.category != "电影" && series.videos.size > 1) "第${e}集" else if (series.videos.size == 1) series.title else (file.folderPath.lastOrNull() ?: file.name.substringBeforeLast("."))
                             val isCurrent = file.fid == (targetPlayFile?.fid ?: "")
+                            val picked = allEpisodesPicked.contains(file.fid)
+                            val downloaded = VideoOffline.find(file.fid)?.status == OfflineEpisode.Status.DONE
+                            val bg = when {
+                                allEpisodesSelecting && picked -> Color(0xFF333333)
+                                isCurrent -> Color(0xFFEDEDED)
+                                else -> Color(0xFFF5F5F5)
+                            }
+                            val fg = when {
+                                allEpisodesSelecting && picked -> Color.White
+                                isCurrent -> Color(0xFF333333)
+                                else -> Color(0xFF333333)
+                            }
                             Box(
-                                modifier = Modifier.fillMaxWidth().height(40.dp).clip(RoundedCornerShape(12.dp)).background(if (isCurrent) Color(0xFF333333) else Color(0xFFF5F5F5)).clickable { showAllEpisodesDialog = false; onPlay(series, file) },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(40.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(bg)
+                                    .then(
+                                        if (isCurrent) Modifier.border(1.5.dp, Color(0xFF333333), RoundedCornerShape(12.dp))
+                                        else Modifier
+                                    )
+                                    .combinedClickable(
+                                        onClick = {
+                                            if (allEpisodesSelecting) {
+                                                if (picked) allEpisodesPicked.remove(file.fid) else allEpisodesPicked.add(file.fid)
+                                            } else {
+                                                showAllEpisodesDialog = false
+                                                onPlay(series, file)
+                                            }
+                                        },
+                                        onLongClick = {
+                                            // 长按进入选择态并自动勾上这一集
+                                            allEpisodesSelecting = true
+                                            if (!picked) allEpisodesPicked.add(file.fid)
+                                        },
+                                    ),
                                 contentAlignment = Alignment.Center
-                            ) { AppText(text = label, color = if (isCurrent) Color.White else Color(0xFF333333), fontSize = 14.sp, fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                            ) {
+                                AppText(
+                                    text = label + if (downloaded) " ⬇" else "",
+                                    color = fg,
+                                    fontSize = 14.sp,
+                                    fontWeight = if (isCurrent || picked) FontWeight.Bold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+
+                    // 选择态底部：已选几集、大概多大，一键下载
+                    if (allEpisodesSelecting) {
+                        val pickedFiles = currentSeasonVideos.filter { allEpisodesPicked.contains(it.fid) }
+                        val pickedBytes = pickedFiles.sumOf { if (it.size > 0) it.size else 0L }
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(top = 4.dp)) {
+                            AppText(
+                                text = if (pickedFiles.isEmpty()) "点上面的集数来选" else
+                                    "已选 ${pickedFiles.size} 集" + if (pickedBytes > 0) " · 约 ${VideoOffline.formatSize(pickedBytes)}" else "",
+                                color = Color(0xFF666666),
+                                fontSize = 13.sp,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Button(
+                                onClick = {
+                                    if (VideoOffline.isMobileNetwork() && pickedFiles.firstOrNull()?.let { mobileHintShown.add(it.fid) } != false) {
+                                        Toast.makeText(context, "正在使用移动数据", Toast.LENGTH_SHORT).show()
+                                    }
+                                    val labelOf: (QuarkFile) -> String = { f ->
+                                        val ep = viewModel.extractEpisodeNumber(f.name, f.parsedInfo?.episode).takeIf { it > 0 }
+                                        val s = f.parsedInfo?.season ?: 1
+                                        val t = if (ep != null) resolveEpisodeTitleOf(series, s, ep) else null
+                                        val c = t?.replace(Regex("^\\s*第\\s*\\d+\\s*集\\s*"), "")?.trim()
+                                        if (ep != null && series.category != "电影" && series.videos.size > 1) {
+                                            "第${ep}集" + if (!c.isNullOrBlank()) " $c" else ""
+                                        } else f.name.substringBeforeLast(".")
+                                    }
+                                    VideoOffline.enqueue(series, pickedFiles, labelOf)
+                                    Toast.makeText(context, "已加入下载队列（${pickedFiles.size} 集）", Toast.LENGTH_SHORT).show()
+                                    allEpisodesSelecting = false
+                                    allEpisodesPicked.clear()
+                                    showAllEpisodesDialog = false
+                                },
+                                enabled = pickedFiles.isNotEmpty(),
+                                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF333333)),
+                            ) { AppText("下载", color = Color.White, fontSize = 14.sp) }
                         }
                     }
                 }
@@ -3173,6 +3941,24 @@ fun MediaDetailScreen(
         }
     }
 }
+
+/** 长按菜单里的一行 */
+@Composable
+private fun EpisodeMenuItem(
+    text: String,
+    color: Color = Color(0xFF222222),
+    onClick: () -> Unit,
+) {
+    AppText(
+        text = text,
+        color = color,
+        style = MaterialTheme.typography.bodyLarge,
+        modifier = Modifier.fillMaxWidth().clickable { onClick() }.padding(vertical = 14.dp),
+    )
+}
+
+/** 移动数据提醒：同一集只提醒一次（本次运行内） */
+private val mobileHintShown = mutableSetOf<String>()
 
 /** 判断是否为物理上不支持变速的压缩音轨（AC3/EAC3/DTS/TrueHD/MLP），用于给用户明确提示 */
 private fun isSpeedUnsupportedAudioMime(mime: String?): Boolean {
@@ -3490,29 +4276,16 @@ private fun LibraryScanButton(
             }
         }
         when {
-            isLoading -> AppText(
-                text = if (total > 0) "${(animated * 100).roundToInt()}%" else "…",
-                color = Color(0xFF1A1A1A),
-                fontSize = 7.sp,
-                fontWeight = FontWeight.Bold,
+            isLoading -> BearScrapeStatus(
+                scraping = true,
+                done = false,
+                modifier = Modifier.size(20.dp)
             )
-            showDone -> Canvas(modifier = Modifier.size(11.dp)) {
-                val stroke = 2.dp.toPx()
-                drawLine(
-                    color = Color(0xFF1A1A1A),
-                    start = Offset(size.width * 0.18f, size.height * 0.54f),
-                    end = Offset(size.width * 0.42f, size.height * 0.76f),
-                    strokeWidth = stroke,
-                    cap = StrokeCap.Round,
-                )
-                drawLine(
-                    color = Color(0xFF1A1A1A),
-                    start = Offset(size.width * 0.42f, size.height * 0.76f),
-                    end = Offset(size.width * 0.84f, size.height * 0.26f),
-                    strokeWidth = stroke,
-                    cap = StrokeCap.Round,
-                )
-            }
+            showDone -> BearScrapeStatus(
+                scraping = false,
+                done = true,
+                modifier = Modifier.size(24.dp)
+            )
             else -> Icon(
                 Icons.Default.Refresh,
                 contentDescription = "刷新",

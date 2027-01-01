@@ -29,6 +29,7 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.OpenInBrowser
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Source
@@ -109,6 +110,18 @@ fun MyScreen(
     onNavigateToChat: () -> Unit,
     onNavigate: (PrefClickEvent) -> Unit,
 ) {
+    // 影视下载这一行右侧要显示「4 集 · 7.5 GB」，跟着下载状态走
+    val offlineItems by io.legado.app.ui.main.video.offline.VideoOffline.items.collectAsStateWithLifecycle()
+    val offlineDoneCount = offlineItems.count {
+        it.status == io.legado.app.ui.main.video.offline.OfflineEpisode.Status.DONE
+    }
+    val offlineDoneBytes = offlineItems.filter {
+        it.status == io.legado.app.ui.main.video.offline.OfflineEpisode.Status.DONE
+    }.sumOf { it.doneBytes }
+    val offlineRunning = offlineItems.count {
+        it.status == io.legado.app.ui.main.video.offline.OfflineEpisode.Status.DOWNLOADING ||
+            it.status == io.legado.app.ui.main.video.offline.OfflineEpisode.Status.QUEUED
+    }
     val scrollBehavior = GlassTopAppBarDefaults.defaultScrollBehavior()
     AppScaffold(
         modifier = Modifier.nestedScroll(scrollBehavior.nestedScrollConnection),
@@ -194,6 +207,14 @@ fun MyScreen(
                 )
                 ClickableSettingItem(
                     title = stringResource(R.string.cache_management),
+                    description = when {
+                        offlineRunning > 0 && offlineDoneCount > 0 ->
+                            "剧集 $offlineRunning 集下载中 · 已存 $offlineDoneCount 集"
+                        offlineRunning > 0 -> "剧集 $offlineRunning 集下载中"
+                        offlineDoneCount > 0 ->
+                            "剧集 $offlineDoneCount 集 · ${io.legado.app.ui.main.video.offline.VideoOffline.formatSize(offlineDoneBytes)}"
+                        else -> null
+                    },
                     imageVector = Icons.Default.Download,
                     onClick = {
                         onNavigate(PrefClickEvent.OpenBookCacheManage)

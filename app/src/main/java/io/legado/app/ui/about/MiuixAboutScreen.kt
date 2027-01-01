@@ -275,8 +275,9 @@ private fun AboutContent(
                     .background(Color.White),
             ) {
                 Image(
-                    painter = painterResource(R.drawable.ic_launcher4),
+                    painter = painterResource(R.drawable.about_icon),
                     contentDescription = null,
+                    contentScale = androidx.compose.ui.layout.ContentScale.Fit,
                     modifier = Modifier.scale(1.1f)
                 )
             }

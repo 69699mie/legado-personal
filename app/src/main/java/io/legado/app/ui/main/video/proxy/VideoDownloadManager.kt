@@ -335,12 +335,46 @@ class VideoDownloadManager(private val client: OkHttpClient) {
                     ProxyStats.onChunkFail(0, System.currentTimeMillis() - tStart)
                     return totalRead
                 }
+                val contentRange = parseContentRange(res.header("Content-Range"))
+                if (res.code == 206 && (
+                        contentRange == null ||
+                            contentRange.start != start ||
+                            (contentRange.end != null && contentRange.end != end)
+                        )
+                ) {
+                    android.util.Log.d(
+                        "VideoDL",
+                        "拒绝写入不匹配的分片响应 id=$id requested=$start-$end " +
+                            "range=${res.header("Content-Range")}"
+                    )
+                    task.code = 416
+                    ProxyStats.onChunkFail(416, System.currentTimeMillis() - tStart)
+                    return totalRead
+                }
 
                 RandomAccessFile(task.file, "rw").use { raf ->
                     raf.seek(start)
                     val buffer = ByteArray(BUFFER_SIZE)
                     var lastMarked = 0L
                     body.byteStream().use { input ->
+                        // 某些 CDN/网关会忽略 Range 并以 200 返回完整文件。请求起点不在 0 时，
+                        // 必须先跳过文件前缀，不能把响应开头写到 raf.seek(start) 的位置。
+                        if (res.code == 200 && start > 0L) {
+                            var skipped = 0L
+                            while (skipped < start && task.running.get()) {
+                                val toSkip = minOf(buffer.size.toLong(), start - skipped).toInt()
+                                val read = input.read(buffer, 0, toSkip)
+                                if (read == -1) break
+                                skipped += read
+                            }
+                            if (skipped < start) {
+                                android.util.Log.d(
+                                    "VideoDL",
+                                    "完整响应跳过前缀失败 id=$id start=$start skipped=$skipped"
+                                )
+                                return@use
+                            }
+                        }
                         while (task.running.get() && totalRead < need) {
                             val toRead = minOf(buffer.size.toLong(), need - totalRead).toInt()
                             val read = input.read(buffer, 0, toRead)
@@ -634,5 +668,21 @@ class VideoDownloadManager(private val client: OkHttpClient) {
         private const val PROGRESS_STEP = 128L * 1024
         // 验证包用：前 2 个分片把直链和响应头打进 logcat，之后不再打
         private val urlDumpLeft = java.util.concurrent.atomic.AtomicInteger(2)
+
+        private val CONTENT_RANGE_REGEX =
+            Regex("""bytes\s+(\d+)-(\d*)\s*/(\d+|\*)""", RegexOption.IGNORE_CASE)
+
+        internal data class ContentRange(val start: Long, val end: Long?, val total: Long?)
+
+        internal fun parseContentRange(value: String?): ContentRange? {
+            if (value.isNullOrBlank()) return null
+            val match = CONTENT_RANGE_REGEX.find(value) ?: return null
+            return runCatching {
+                val start = match.groupValues[1].toLong()
+                val end = match.groupValues[2].takeIf { it.isNotBlank() }?.toLong()
+                val total = match.groupValues[3].takeIf { it != "*" }?.toLong()
+                if (end != null && end < start) null else ContentRange(start, end, total)
+            }.getOrNull()
+        }
     }
 }

@@ -333,20 +333,27 @@ open class MainActivity : BaseComposeActivity(), AudioPlay.CallBack {
     override fun Content() {
         val videoViewModel: VideoScraperViewModel = koinViewModel()
         val videoUiState by videoViewModel.uiState.collectAsStateWithLifecycle()
-        
+
         var showSplashOverlay by remember { mutableStateOf(true) }
 
-        // 🌟 只要有了列表数据，或者加载完毕，立刻撤掉遮罩，绝不傻等刮削完成
-        LaunchedEffect(videoUiState.isLoading, videoUiState.seriesList) {
-            if (!videoUiState.isLoading || videoUiState.seriesList.isNotEmpty()) {
-                kotlinx.coroutines.delay(50) // 留一点点给系统渲染
-                showSplashOverlay = false
-            }
+        // 启动遮罩时序（509）：
+        // 1) 最短展示 1200ms，保证底部三点动画完整播一轮，避免“一闪而过”；
+        // 2) 最短时长到且首页内容就绪（加载结束或已有列表）后再撤，撤前留一点点渲染时间；
+        // 3) 3000ms 无条件兜底，弱网/首次隐私门/异常状态下绝不永久挡住操作。
+        // 计时类 effect 一律用 Unit 键只跑一次；数据就绪判断单独放一个 effect，
+        // 避免 seriesList 刷新把 delay 计时反复重置。
+        var splashMinElapsed by remember { mutableStateOf(false) }
+        LaunchedEffect(Unit) {
+            kotlinx.coroutines.delay(1200)
+            splashMinElapsed = true
         }
         LaunchedEffect(Unit) {
-            // 极端情况兜底：最多等 1.5 秒，强制放行，防止网络卡死
-            kotlinx.coroutines.delay(1500)
-            if (showSplashOverlay) {
+            kotlinx.coroutines.delay(3000)
+            showSplashOverlay = false
+        }
+        LaunchedEffect(splashMinElapsed, videoUiState.isLoading, videoUiState.seriesList) {
+            if (splashMinElapsed && (!videoUiState.isLoading || videoUiState.seriesList.isNotEmpty())) {
+                kotlinx.coroutines.delay(50) // 留一点点给系统渲染
                 showSplashOverlay = false
             }
         }
@@ -506,11 +513,12 @@ open class MainActivity : BaseComposeActivity(), AudioPlay.CallBack {
                 }
             }
             TextSheetHost()
-            
+
             AnimatedVisibility(
                 visible = showSplashOverlay,
                 enter = fadeIn(animationSpec = tween(durationMillis = 0)),
-                exit = fadeOut(animationSpec = tween(durationMillis = 400))
+                // 509：首页已在不透明遮罩下完成首帧，退出只做 150ms 极短淡出，避免长时间与首页叠影
+                exit = fadeOut(animationSpec = tween(durationMillis = 150))
             ) {
                 SplashOverlay()
             }
@@ -663,7 +671,7 @@ fun SplashOverlay() {
                 contentDescription = null,
                 modifier = Modifier
                     .size(88.dp)
-                    .clip(RoundedCornerShape(22.dp)) // 🌟 核心修复：强制切出与系统一致的圆角
+                    .clip(RoundedCornerShape(22.dp)) // 核心修复：强制切出与系统一致的圆角
                     .graphicsLayer(scaleX = scale.value, scaleY = scale.value)
             )
         }

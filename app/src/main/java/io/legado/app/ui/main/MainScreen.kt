@@ -168,6 +168,18 @@ fun MainScreen(
     val videoUiState by videoViewModel.uiState.collectAsStateWithLifecycle()
     val isVideoPlaying = videoUiState.playUrl != null || videoUiState.currentPlayFile != null || videoUiState.isDirectPlay
 
+    // 兜底：播放状态一旦结束（解析失败、被系统打断、异常退出都算），把屏幕转回竖屏。
+    // 之前只有播放器自己的 onBack / onDispose 会复位，解析失败弹窗那条路没人复位，
+    // 屏幕就一直横着，得杀进程才能转回来。
+    var wasVideoPlaying by remember { mutableStateOf(false) }
+    LaunchedEffect(isVideoPlaying) {
+        if (wasVideoPlaying && !isVideoPlaying) {
+            (context as? ComponentActivity)?.requestedOrientation =
+                android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        }
+        wasVideoPlaying = isVideoPlaying
+    }
+
     LaunchedEffect(effects, context) {
         effects.collectLatest { effect ->
             when (effect) {

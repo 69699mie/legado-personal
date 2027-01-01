@@ -16,7 +16,7 @@
     </style>
 
     <style name="Theme.App.Starting" parent="Theme.SplashScreen">
-        <!-- 核心修复：背景设为影视库底色，图标透明，并增加 windowBackground 兜底 -->
+        <!-- 起始窗只铺底色；角色+三点动画由 Compose 遮罩出。系统帧放静态图标会在慢首帧时长时间定格，已弃用 -->
         <item name="windowSplashScreenBackground">#F7F8FA</item>
         <item name="windowSplashScreenAnimatedIcon">@android:color/transparent</item>
         <item name="android:windowBackground">#F7F8FA</item>

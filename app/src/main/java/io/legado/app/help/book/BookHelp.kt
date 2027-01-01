@@ -504,6 +504,24 @@ object BookHelp {
         }
     }
 
+    /**
+     * 漫画阅读器只读命中已保存图片（显式下载或此前有效缓存）。
+     *
+     * 与 [acquireReadingImage] 不同：未命中时不联网、不写 .online 标记、不触发在线缓存清理，
+     * 由调用方继续走原有 Coil/书源网络链路。
+     */
+    suspend fun acquireCachedReadingImage(
+        bookUrl: String?,
+        src: String,
+    ): Pair<File, Closeable>? = withContext(IO) {
+        if (bookUrl.isNullOrBlank()) return@withContext null
+        val book = appDb.bookDao.getBook(bookUrl) ?: return@withContext null
+        val file = getImage(book, src)
+        if (!imageFiles.isValid(file)) return@withContext null
+        imageFiles.touch(file)
+        file to pinImageFile(file)
+    }
+
     fun pinImageFile(file: File): Closeable {
         val lease = imageFiles.pin(file)
         val closed = AtomicBoolean()

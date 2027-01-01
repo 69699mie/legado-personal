@@ -123,9 +123,9 @@ private fun MaterialAboutScreen(
                     .align(Alignment.CenterHorizontally),
             ) {
                 Image(
-                    painter = painterResource(R.drawable.ic_launcher4),
+                    painter = painterResource(R.drawable.about_icon),
                     contentDescription = null,
-                    contentScale = ContentScale.Crop,
+                    contentScale = ContentScale.Fit,
                     modifier = Modifier.size(120.dp)
                 )
             }

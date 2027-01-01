@@ -8,6 +8,9 @@ import androidx.lifecycle.viewModelScope
 import io.legado.app.data.dao.VideoScrapedDao
 import io.legado.app.data.entities.VideoScrapedEntity
 import io.legado.app.data.repository.VideoSettingsRepository
+import io.legado.app.ui.main.video.offline.DownloadSource
+import io.legado.app.ui.main.video.offline.OfflineEpisode
+import io.legado.app.ui.main.video.offline.VideoOffline
 import io.legado.app.help.video.introoutro.EpisodeIntroOutro
 import io.legado.app.help.video.introoutro.EpisodeIntroOutroStore
 import io.legado.app.help.video.LibrarySyncPolicy
@@ -149,7 +152,20 @@ data class ScrapeCacheItem(
      * 逐条季号（fid/文件名）只认当时那批文件，盘上新增的第 219 集对不上就会回落成第 1 季、
      * 去第一季要第 219 集永远要不到。这里存一份剧级季号，给所有没有逐条记录的文件兜底。
      */
-    val forcedSeason: Int = 0
+    val forcedSeason: Int = 0,
+    /**
+     * 本轮网盘扫描已读到、但 TMDB 尚未成功落库的文件列表。
+     * 与 cachedVideos 分开：cachedVideos 仍是上一次成功刮削的集合，保证失败重试和
+     * 增删判定不被“预落盘列表”提前当成已完成；这里只做扫描结果持久化/恢复依据。
+     */
+    val pendingVideos: List<QuarkFile> = emptyList(),
+    val pendingSignature: String = "",
+    val pendingReason: String = "",
+    val pendingAt: Long = 0L,
+    /** 最近一次 TMDB 刮削尝试对应的文件指纹；同一批文件失败后短退避，避免每次回前台都全量请求。 */
+    val metadataAttemptSignature: String = "",
+    val metadataAttemptAt: Long = 0L,
+    val metadataAttemptSucceeded: Boolean = false
 )
 
 /** 刮削任务：全量 or 只补新增集 */
@@ -177,8 +193,24 @@ class VideoScraperViewModel(
          * 实例级门闩挡不住两个实例同时扫描（实测会并发两轮、把缺席计数写乱）。
          */
         private val libraryScanRunning = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        /** 最近一次扫描尝试结束时间（成功或失败都更新），用于避免异常时高频打网盘接口。 */
         @Volatile
-        private var lastLibraryScanAt = 0L
+        private var lastLibraryScanAttemptAt = 0L
+
+        /** 最近一次网盘目录扫描成功时间；失败/Cookie 异常不会推进它。 */
+        @Volatile
+        private var lastLibraryScanSuccessAt = 0L
+
+        /** 最近一次扫描失败时间；失败后使用较短退避，而不是套用成功后的 30 秒限频。 */
+        @Volatile
+        private var lastLibraryScanFailureAt = 0L
+
+        private const val FOREGROUND_SCAN_SUCCESS_INTERVAL_MS = 30_000L
+        private const val FOREGROUND_SCAN_FAILURE_RETRY_INTERVAL_MS = 15_000L
+        private const val MANUAL_SCAN_SUCCESS_INTERVAL_MS = 30_000L
+        private const val METADATA_FAILURE_RETRY_INTERVAL_MS = 5 * 60_000L
+        private const val MODE_METADATA_BACKOFF = 3
 
         /** 后台补集标题的单飞门闩：进程内只跑一轮，避免多宿主各起一份 */
         private val titleRefreshRunning = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -229,6 +261,12 @@ class VideoScraperViewModel(
     private var isHandlingPendingRequest = false
 
     init {
+        // 离线下载：每次解析直链都用当前登录 Cookie，断点续传也走这一条
+        VideoOffline.init()
+        VideoOffline.attachUrlProvider { fid ->
+            val cookie = _uiState.value.cookie
+            fetchDirectDownloadUrl(fid, cookie)?.let { DownloadSource(it, cookie) }
+        }
         // 别的实例补到标题后，把自己这边的 seriesList 也换掉（跨实例同步，见 titleUpdates 注释）
         viewModelScope.launch {
             titleUpdates.collect { (id, item) ->
@@ -286,8 +324,9 @@ class VideoScraperViewModel(
                 }
             }
 
-            fetchQuarkFiles("0")
-            if (fids.isNotEmpty()) loadLibraryVideos()
+            // 根目录浏览列表不能阻塞影视库递归扫描：网盘根目录慢时，新增集扫描也会被一起拖住。
+            launch(Dispatchers.IO) { fetchQuarkFiles("0") }
+            if (fids.isNotEmpty()) loadLibraryVideos(trigger = "cold_start")
             // 一启动就把补标题队列拉起来：启动页那一两秒就在干活，进主页时已经补好一批，
             // 不用等用户点进详情页。全程静默，失败也只是下一轮再试。
             startBackgroundTitleRefresh()
@@ -520,15 +559,24 @@ class VideoScraperViewModel(
     }
 
     private fun saveScrapedCache() {
-        viewModelScope.launch(Dispatchers.IO) {
-            // entities 在锁内生成：拿到的永远是最新内存快照，不会把刚补上的标题写回旧值
-            cacheWriteMutex.withLock {
-                try {
-                    videoScrapedDao.replaceAll(scrapedCache.map { (id, item) -> item.toEntity(id) })
-                } catch (e: Exception) {
-                    e.printStackTrace()
-                }
+        viewModelScope.launch(Dispatchers.IO) { persistScrapedCache() }
+    }
+
+    /** 扫描列表在请求 TMDB 前需要确保落盘时使用：等待 Room 写入完成，避免进程立刻被杀丢列表。 */
+    private suspend fun persistScrapedCache() {
+        // entities 在锁内生成：拿到的永远是最新内存快照，不会把刚补上的标题写回旧值
+        cacheWriteMutex.withLock {
+            try {
+                videoScrapedDao.replaceAll(scrapedCache.map { (id, item) -> item.toEntity(id) })
+            } catch (e: Exception) {
+                e.printStackTrace()
             }
+        }
+    }
+
+    private fun syncLog(message: String) {
+        if (io.legado.app.BuildConfig.DEBUG || io.legado.app.BuildConfig.TEST_HOOKS) {
+            android.util.Log.i("VideoScrapeSync", message)
         }
     }
 
@@ -539,6 +587,11 @@ class VideoScraperViewModel(
     // 2) 只补不删：TMDB 这轮没给标题就保留旧值，绝不把已有标题写空；
     // 3) 不动剧名/海报/简介：只写 seasonEpisodeTitles / seasonEpisodeStills（以及单季剧的旧表），
     //    避免触发按剧名索引的片头片尾学习数据清理。
+
+    private val _scanMessages = kotlinx.coroutines.flow.MutableSharedFlow<String>(
+        extraBufferCapacity = 1
+    )
+    val scanMessages: kotlinx.coroutines.flow.SharedFlow<String> = _scanMessages
 
     /** 用户刚点开的剧排到最前（P0），下一轮先处理它 */
     private val titleRefreshPriority = java.util.concurrent.ConcurrentLinkedDeque<String>()
@@ -908,7 +961,11 @@ class VideoScraperViewModel(
         val gapRetry: Boolean = false
     )
 
-    private fun decideScrape(cached: ScrapeCacheItem?, videos: List<QuarkFile>): ScrapeDecision {
+    private fun decideScrape(
+        cached: ScrapeCacheItem?,
+        videos: List<QuarkFile>,
+        forceMetadataRetry: Boolean = false
+    ): ScrapeDecision {
         if (cached == null) return ScrapeDecision(2)
         val oldMap = cachedEpisodeKeys(cached)
         val newMap = newEpisodeKeys(videos)
@@ -922,6 +979,19 @@ class VideoScraperViewModel(
             val oldSize = oldMap[k]
             oldSize == null || (oldSize > 0L && newMap[k]!! > 0L && oldSize != newMap[k])
         }.toSet()
+
+        // 同一批文件刚请求 TMDB 失败时先退避。必须放在“重合度 < 50% 视为换片源”之前：
+        // 老缓存只有 4 集、网盘已有 12 集时重合度天然很低，但文件签名没变，不应每次启动都重试。
+        val currentSignature = buildSeriesFingerprint(videos)
+        val now = System.currentTimeMillis()
+        val inMetadataFailureBackoff = added.isNotEmpty() &&
+            cached.metadataAttemptSignature == currentSignature &&
+            !cached.metadataAttemptSucceeded &&
+            cached.metadataAttemptAt > 0L &&
+            now - cached.metadataAttemptAt < METADATA_FAILURE_RETRY_INTERVAL_MS
+        if (inMetadataFailureBackoff && !forceMetadataRetry) {
+            return ScrapeDecision(MODE_METADATA_BACKOFF, added, removed)
+        }
 
         // 大面积变化（重合度 < 50%）才视为换了片源，整部重刮
         val overlap = (oldKeys intersect newKeys).size.toDouble() / maxOf(oldKeys.size, newKeys.size)
@@ -943,10 +1013,13 @@ class VideoScraperViewModel(
             return ScrapeDecision(2, gapRetry = true)
         }
 
-        return when {
+        if (added.isNotEmpty()) {
             // 有新增集就整部重刮：全量路径会先继承旧标题再按 TMDB 季集覆写，新集标题必不会漏；
             // 增量只补"季_集"完全对齐的键，一旦集号与 TMDB 错位新集就没标题（曾经踩过）。
-            added.isNotEmpty() -> ScrapeDecision(2, added, removed)
+            return ScrapeDecision(2, added, removed)
+        }
+
+        return when {
             removed.isNotEmpty() -> ScrapeDecision(0, emptySet(), removed)
             else -> ScrapeDecision(0)
         }
@@ -1135,37 +1208,7 @@ class VideoScraperViewModel(
                     sEpStills = map
                 }
                 
-                json.optJSONArray("cachedVideos")?.let { arr ->
-                    val list = mutableListOf<QuarkFile>()
-                    for (i in 0 until arr.length()) {
-                        val obj = arr.getJSONObject(i)
-                        val parsedInfoObj = obj.optJSONObject("parsedInfo")
-                        val parsedInfo = if (parsedInfoObj != null) {
-                            ParsedVideoName(
-                                title = parsedInfoObj.optString("title"),
-                                season = parsedInfoObj.optInt("season", 1),
-                                episode = parsedInfoObj.optInt("episode", 0),
-                                year = parsedInfoObj.optInt("year", 0).takeIf { it > 0 },
-                                isVideo = true
-                            )
-                        } else null
-                        val pathsArray = obj.optJSONArray("folderPath")
-                        val paths = mutableListOf<String>()
-                        if (pathsArray != null) {
-                            for (j in 0 until pathsArray.length()) paths.add(pathsArray.getString(j))
-                        }
-                        list.add(QuarkFile(
-                            fid = obj.optString("fid"),
-                            name = obj.optString("name"),
-                            isFolder = false,
-                            category = obj.optString("category"),
-                            folderPath = paths,
-                            parsedInfo = parsedInfo,
-                            size = obj.optLong("size", 0L)
-                        ))
-                    }
-                    videos = list
-                }
+                videos = parseQuarkFiles(json.optJSONArray("cachedVideos"))
             }
         } catch (e: Exception) { e.printStackTrace() }
 
@@ -1178,6 +1221,13 @@ class VideoScraperViewModel(
         var gapAttempts = 0
         var tmdbId = 0
         var forcedSeason = 0
+        var pendingVideos = emptyList<QuarkFile>()
+        var pendingSignature = ""
+        var pendingReason = ""
+        var pendingAt = 0L
+        var metadataAttemptSignature = ""
+        var metadataAttemptAt = 0L
+        var metadataAttemptSucceeded = false
         try {
             if (extraData.isNotBlank()) {
                 val json = JSONObject(extraData)
@@ -1187,6 +1237,13 @@ class VideoScraperViewModel(
                 gapAttempts = json.optInt("gapAttempts", 0)
                 tmdbId = json.optInt("tmdbId", 0)
                 forcedSeason = json.optInt("forcedSeason", 0)
+                pendingVideos = parseQuarkFiles(json.optJSONArray("pendingVideos"))
+                pendingSignature = json.optString("pendingSignature", "")
+                pendingReason = json.optString("pendingReason", "")
+                pendingAt = json.optLong("pendingAt", 0L)
+                metadataAttemptSignature = json.optString("metadataAttemptSignature", "")
+                metadataAttemptAt = json.optLong("metadataAttemptAt", 0L)
+                metadataAttemptSucceeded = json.optBoolean("metadataAttemptSucceeded", false)
                 json.optJSONObject("seasonOverrideByFid")?.let { obj ->
                     val map = mutableMapOf<String, Int>()
                     obj.keys().forEach { k -> map[k] = obj.optInt(k, 0) }
@@ -1223,8 +1280,72 @@ class VideoScraperViewModel(
             titleAttemptAt = titleAttemptAt,
             gapAttempts = gapAttempts,
             tmdbId = tmdbId,
-            forcedSeason = forcedSeason
+            forcedSeason = forcedSeason,
+            pendingVideos = pendingVideos,
+            pendingSignature = pendingSignature,
+            pendingReason = pendingReason,
+            pendingAt = pendingAt,
+            metadataAttemptSignature = metadataAttemptSignature,
+            metadataAttemptAt = metadataAttemptAt,
+            metadataAttemptSucceeded = metadataAttemptSucceeded
         )
+    }
+
+    private fun parseQuarkFiles(arr: JSONArray?): List<QuarkFile> {
+        if (arr == null) return emptyList()
+        val list = mutableListOf<QuarkFile>()
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            val parsedInfoObj = obj.optJSONObject("parsedInfo")
+            val parsedInfo = if (parsedInfoObj != null) {
+                ParsedVideoName(
+                    title = parsedInfoObj.optString("title"),
+                    season = parsedInfoObj.optInt("season", 1),
+                    episode = parsedInfoObj.optInt("episode", 0),
+                    year = parsedInfoObj.optInt("year", 0).takeIf { it > 0 },
+                    isVideo = true
+                )
+            } else {
+                null
+            }
+            val pathsArray = obj.optJSONArray("folderPath")
+            val paths = mutableListOf<String>()
+            if (pathsArray != null) {
+                for (j in 0 until pathsArray.length()) paths.add(pathsArray.optString(j))
+            }
+            list.add(
+                QuarkFile(
+                    fid = obj.optString("fid"),
+                    name = obj.optString("name"),
+                    isFolder = obj.optBoolean("isFolder", false),
+                    category = obj.optString("category"),
+                    folderPath = paths,
+                    parsedInfo = parsedInfo,
+                    size = obj.optLong("size", 0L)
+                )
+            )
+        }
+        return list
+    }
+
+    private fun quarkFileToJson(file: QuarkFile): JSONObject = JSONObject().apply {
+        put("fid", file.fid)
+        put("name", file.name)
+        put("isFolder", file.isFolder)
+        put("size", file.size)
+        put("category", file.category)
+        put("folderPath", JSONArray().apply { file.folderPath.forEach { put(it) } })
+        file.parsedInfo?.let { info ->
+            put(
+                "parsedInfo",
+                JSONObject().apply {
+                    put("title", info.title)
+                    put("season", info.season)
+                    put("episode", info.episode)
+                    put("year", info.year ?: 0)
+                }
+            )
+        }
     }
 
     private fun ScrapeCacheItem.toEntity(id: String): VideoScrapedEntity {
@@ -1255,27 +1376,12 @@ class VideoScraperViewModel(
             seasonEpisodeStills.forEach { (k, v) -> sEpStillsObj.put(k, v) }
             extraObj.put("seasonEpisodeStills", sEpStillsObj)
 
-            val videosArr = JSONArray()
-            cachedVideos.forEach { file ->
-                val fileObj = JSONObject().apply {
-                    put("fid", file.fid)
-                    put("name", file.name)
-                    put("size", file.size)
-                    put("category", file.category)
-                    val pathsArr = JSONArray().apply { file.folderPath.forEach { put(it) } }
-                    put("folderPath", pathsArr)
-                    file.parsedInfo?.let { info ->
-                        put("parsedInfo", JSONObject().apply {
-                            put("title", info.title)
-                            put("season", info.season)
-                            put("episode", info.episode)
-                            put("year", info.year ?: 0)
-                        })
-                    }
-                }
-                videosArr.put(fileObj)
-            }
-            extraObj.put("cachedVideos", videosArr)
+            extraObj.put("cachedVideos", JSONArray().apply {
+                cachedVideos.forEach { put(quarkFileToJson(it)) }
+            })
+            extraObj.put("pendingVideos", JSONArray().apply {
+                pendingVideos.forEach { put(quarkFileToJson(it)) }
+            })
 
             // 新增字段（与旧字段并存，旧的读取方仍可用）
             extraObj.put("seriesPath", seriesPath)
@@ -1290,6 +1396,12 @@ class VideoScraperViewModel(
             extraObj.put("gapAttempts", gapAttempts)
             extraObj.put("tmdbId", tmdbId)
             if (forcedSeason > 0) extraObj.put("forcedSeason", forcedSeason)
+            extraObj.put("pendingSignature", pendingSignature)
+            extraObj.put("pendingReason", pendingReason)
+            extraObj.put("pendingAt", pendingAt)
+            extraObj.put("metadataAttemptSignature", metadataAttemptSignature)
+            extraObj.put("metadataAttemptAt", metadataAttemptAt)
+            extraObj.put("metadataAttemptSucceeded", metadataAttemptSucceeded)
         } catch (e: Exception) { e.printStackTrace() }
 
         return VideoScrapedEntity(
@@ -1428,11 +1540,32 @@ class VideoScraperViewModel(
         }
     }
 
-    fun loadLibraryVideos() {
+    fun onManualScanClick() {
+        if (libraryScanRunning.get() || libraryScanJob?.isActive == true || _uiState.value.isScraping) {
+            _scanMessages.tryEmit("正在同步中，请稍候")
+            return
+        }
+        val now = System.currentTimeMillis()
+        val sinceSuccess = now - lastLibraryScanSuccessAt
+        if (lastLibraryScanSuccessAt > 0L && sinceSuccess in 0 until MANUAL_SCAN_SUCCESS_INTERVAL_MS) {
+            val remainSeconds = ((MANUAL_SCAN_SUCCESS_INTERVAL_MS - sinceSuccess + 999L) / 1000L)
+                .coerceAtLeast(1L)
+            _scanMessages.tryEmit("刚刚已同步，${remainSeconds} 秒后可再次刷新")
+            syncLog("manual scan throttled elapsed=$sinceSuccess")
+            return
+        }
+        loadLibraryVideos(trigger = "manual")
+    }
+
+    fun loadLibraryVideos(trigger: String = "manual") {
         // 单飞：用原子门闩而不是只看 Job 状态——刷新按钮和回前台自动刷新可能在不同线程同时进来，
         // 只判 isActive 会两边都通过，扫描就并发跑两轮，把缺席计数和缓存写乱
-        if (!libraryScanRunning.compareAndSet(false, true)) return
-        currentScanStartedAt = System.currentTimeMillis()
+        if (!libraryScanRunning.compareAndSet(false, true)) {
+            syncLog("scan skip trigger=$trigger reason=already_running")
+            return
+        }
+        val startedAt = System.currentTimeMillis()
+        currentScanStartedAt = startedAt
         val cookie = _uiState.value.cookie
         val apiKey = _uiState.value.tmdbApiKey
         val libs = _uiState.value.selectedLibraryFids
@@ -1440,8 +1573,10 @@ class VideoScraperViewModel(
         if (libs.isEmpty()) {
             _uiState.update { it.copy(seriesList = emptyList(), errorMsg = "请先勾选文件夹", isLoading = false, isScraping = false) }
             libraryScanRunning.set(false)
+            syncLog("scan skip trigger=$trigger reason=no_library")
             return
         }
+        syncLog("scan start trigger=$trigger libs=${libs.size} cached=${scrapedCache.size}")
 
         _uiState.update {
             it.copy(
@@ -1460,6 +1595,13 @@ class VideoScraperViewModel(
         }
 
         libraryScanJob = viewModelScope.launch {
+            var scanSucceeded = false
+            var addedEpisodeCount = 0
+            var removedEpisodeCount = 0
+            var fullScrapeCount = 0
+            var incrementalScrapeCount = 0
+            var gapRetryCount = 0
+            var metadataBackoffCount = 0
             try {
                 val allVideos = mutableListOf<QuarkFile>()
                 val loadedOkFids = mutableSetOf<String>()
@@ -1485,6 +1627,7 @@ class VideoScraperViewModel(
 
                 // 🌟 核心修复：防空结果误清空缓存
                 if (uniqueVideos.isEmpty() && scrapedCache.isNotEmpty()) {
+                    syncLog("scan failed trigger=$trigger reason=empty_remote_files loadedOk=${loadedOkFids.size}/${libs.size}")
                     _uiState.update {
                         it.copy(
                             isLoading = false,
@@ -1598,8 +1741,13 @@ class VideoScraperViewModel(
                     // 手动季号在扫描结果之上生效，且缓存里的 cachedVideos 也用它 → 不会被下次扫描覆盖
                     val videosFixed = applySeasonOverrides(baseSeries.videos, cached)
                     val series = baseSeries.copy(videos = videosFixed)
+                    val fileSignature = buildSeriesFingerprint(videosFixed)
 
-                    val decision = decideScrape(cached, videosFixed)
+                    val decision = decideScrape(
+                        cached = cached,
+                        videos = videosFixed,
+                        forceMetadataRetry = trigger == "manual"
+                    )
 
                     // 集被删掉时，同步清掉对应的标题/剧照键，避免残留脏数据
                     var merged = cached
@@ -1639,34 +1787,90 @@ class VideoScraperViewModel(
                         )
                     } else series
 
+                    removedEpisodeCount += decision.removedKeys.size
                     when (decision.mode) {
-                        2 -> tasks.add(ScrapeTask(series, true, gapRetry = decision.gapRetry))
-                        1 -> tasks.add(ScrapeTask(series, false, decision.addedKeys))
+                        2 -> {
+                            tasks.add(ScrapeTask(series, true, gapRetry = decision.gapRetry))
+                            addedEpisodeCount += decision.addedKeys.size
+                            if (decision.gapRetry) gapRetryCount++ else fullScrapeCount++
+                        }
+                        1 -> {
+                            tasks.add(ScrapeTask(series, false, decision.addedKeys))
+                            addedEpisodeCount += decision.addedKeys.size
+                            incrementalScrapeCount++
+                        }
+                        MODE_METADATA_BACKOFF -> metadataBackoffCount++
                         else -> Unit
                     }
 
-                    if (decision.mode == 0) {
-                        // 本轮不需要刮削：直接把当前文件集落盘（下次只按增量判断，不再全量比对）
-                        val carry = merged ?: ScrapeCacheItem(
-                            title = resultSeries.title, category = resultSeries.category,
-                            posterUrl = null, backdropUrl = null, overview = null, rating = null,
-                            groupName = resultSeries.groupName, isManuallyEdited = false
-                        )
-                        scrapedCache[baseSeries.id] = carry.copy(
+                    val metadataCarry = merged ?: ScrapeCacheItem(
+                        title = resultSeries.title, category = resultSeries.category,
+                        posterUrl = null, backdropUrl = null, overview = null, rating = null,
+                        groupName = resultSeries.groupName, isManuallyEdited = false
+                    )
+                    val pendingReason = when (decision.mode) {
+                        MODE_METADATA_BACKOFF -> "metadata_backoff"
+                        else -> when {
+                            decision.gapRetry -> "gap_retry"
+                            decision.addedKeys.isNotEmpty() -> "episodes_changed"
+                            decision.mode == 2 -> "full_scrape"
+                            decision.mode == 1 -> "incremental"
+                            else -> ""
+                        }
+                    }
+                    // 指纹内部已排序，不能再用 List 顺序比较；网盘返回顺序变化不算文件集变化。
+                    val samePendingSnapshot = metadataCarry.pendingSignature == fileSignature &&
+                        metadataCarry.pendingReason == pendingReason
+                    val pendingAt = if (samePendingSnapshot && metadataCarry.pendingAt > 0L) {
+                        metadataCarry.pendingAt
+                    } else {
+                        System.currentTimeMillis()
+                    }
+
+                    scrapedCache[baseSeries.id] = if (decision.mode == 0) {
+                        // 本轮不需要刮削：直接把当前文件集落盘（下次只按增量判断，不再全量比对）。
+                        // 删除集的标题/剧照已在上面从 merged 中清掉，同时清掉可能残留的 pending。
+                        metadataCarry.copy(
                             seriesPath = pathKey,
                             // 同样用实时分组名落盘：下一轮不用再靠"实时覆盖"救，存量数据自然自愈
                             groupName = resultSeries.groupName,
-                            fileListSignature = buildSeriesFingerprint(videosFixed),
-                            cachedVideos = videosFixed
+                            fileListSignature = fileSignature,
+                            cachedVideos = videosFixed,
+                            pendingVideos = emptyList(),
+                            pendingSignature = "",
+                            pendingReason = "",
+                            pendingAt = 0L
                         )
-                    } else if (merged != null) {
-                        // 有刮削任务在跑：只先更新路径，集列表等刮削成功后再落盘，失败则下一轮重试
-                        scrapedCache[baseSeries.id] = merged.copy(seriesPath = pathKey)
+                    } else {
+                        // 有 TMDB 任务或失败退避时：旧海报/标题/手动映射原样保留，同时把本轮网盘文件列表
+                        // 单独写入 pending*。不能提前覆盖 cachedVideos，否则失败后会被判定为“无变化”，
+                        // 丢失新增集的快速重试机会；刮削成功后才把 pending 转正并清空。
+                        // 文件签名和原因没变时保留首次 pendingAt，避免每次扫描都把整表时间戳刷新成“有变化”。
+                        metadataCarry.copy(
+                            seriesPath = pathKey,
+                            groupName = resultSeries.groupName,
+                            pendingVideos = videosFixed,
+                            pendingSignature = fileSignature,
+                            pendingReason = pendingReason,
+                            pendingAt = pendingAt
+                        )
                     }
 
                     resultSeries
                 }.sortedWith(compareBy(pinyinCollator) { it.title })
                     .map { alignTitlesFromCache(it) }
+
+                // 新增集/文件变化优先于低频缺标题重试；用户刚打开的剧再提到最前。
+                tasks.sortWith(
+                    compareBy<ScrapeTask> { if (it.gapRetry) 1 else 0 }
+                        .thenBy { if (titleRefreshPriority.contains(it.series.id)) 0 else 1 }
+                        .thenByDescending { it.newEpisodeKeys.size }
+                        .thenBy { it.series.title }
+                )
+
+                // 请求 TMDB 前先把本轮网盘列表和旧元数据落盘；TMDB 失败不会清空旧海报/标题。
+                withContext(Dispatchers.IO) { persistScrapedCache() }
+                scanSucceeded = true
 
                 _uiState.update {
                     it.copy(
@@ -1692,6 +1896,12 @@ class VideoScraperViewModel(
                             "purged=$purgedSeries tasks=${tasks.size} msg=$syncMsg"
                     )
                 }
+                syncLog(
+                    "scan success trigger=$trigger series=${finalSeriesList.size} videos=${uniqueVideos.size} " +
+                        "added=$addedEpisodeCount removed=$removedEpisodeCount full=$fullScrapeCount " +
+                        "incremental=$incrementalScrapeCount gapRetry=$gapRetryCount " +
+                        "metadataBackoff=$metadataBackoffCount tasks=${tasks.size}"
+                )
 
                 if (apiKey.isNotBlank() && tasks.isNotEmpty()) {
                     _uiState.update { it.copy(isScraping = true, syncMessage = syncMsg) }
@@ -1704,6 +1914,7 @@ class VideoScraperViewModel(
                 }
 
             } catch (e: Exception) {
+                syncLog("scan failed trigger=$trigger error=${e.javaClass.simpleName}:${e.message}")
                 _uiState.update {
                     it.copy(
                         isLoading = false,
@@ -1713,22 +1924,54 @@ class VideoScraperViewModel(
                     )
                 }
             } finally {
-                lastLibraryScanAt = System.currentTimeMillis()
+                val finishedAt = System.currentTimeMillis()
+                lastLibraryScanAttemptAt = finishedAt
+                if (scanSucceeded) {
+                    lastLibraryScanSuccessAt = finishedAt
+                } else {
+                    lastLibraryScanFailureAt = finishedAt
+                }
                 libraryScanRunning.set(false)
             }
         }
     }
 
     /**
-     * 回到前台时的静默同步：距上次扫描不足 5 分钟、或已有一轮在跑，就直接跳过。
-     * 只做增量判断，不强制重刮，避免频繁拉 TMDB。
+     * 回到前台时的静默同步。
+     *
+     * 成功扫描后 30 秒内不重复拉网盘；失败/Cookie/网络异常只走 15 秒短退避，
+     * 不写入成功时间，避免一次失败后仍被 5 分钟限频压住。已有扫描在跑时直接跳过。
      */
-    fun refreshLibraryIfStale(minIntervalMs: Long = 5 * 60 * 1000L) {
-        if (libraryScanJob?.isActive == true) return
+    fun refreshLibraryIfStale(
+        successIntervalMs: Long = FOREGROUND_SCAN_SUCCESS_INTERVAL_MS,
+        failureRetryIntervalMs: Long = FOREGROUND_SCAN_FAILURE_RETRY_INTERVAL_MS
+    ) {
+        if (libraryScanJob?.isActive == true) {
+            syncLog("resume skip reason=job_active")
+            return
+        }
+        if (libraryScanRunning.get()) {
+            syncLog("resume skip reason=scan_running")
+            return
+        }
+        if (_uiState.value.isScraping) {
+            syncLog("resume skip reason=metadata_running")
+            return
+        }
         if (_uiState.value.selectedLibraryFids.isEmpty()) return
         val now = System.currentTimeMillis()
-        if (lastLibraryScanAt > 0L && now - lastLibraryScanAt < minIntervalMs) return
-        loadLibraryVideos()
+        val hasFailureAfterSuccess = lastLibraryScanFailureAt > lastLibraryScanSuccessAt
+        if (hasFailureAfterSuccess) {
+            if (lastLibraryScanFailureAt > 0L && now - lastLibraryScanFailureAt < failureRetryIntervalMs) {
+                syncLog("resume skip reason=failure_backoff elapsed=${now - lastLibraryScanFailureAt}")
+                return
+            }
+        } else if (lastLibraryScanSuccessAt > 0L && now - lastLibraryScanSuccessAt < successIntervalMs) {
+            syncLog("resume skip reason=success_throttle elapsed=${now - lastLibraryScanSuccessAt}")
+            return
+        }
+        syncLog("resume trigger scan")
+        loadLibraryVideos(trigger = "on_resume")
     }
 
     private fun aggregateToSeries(videos: List<QuarkFile>): List<MediaSeries> {
@@ -1906,6 +2149,10 @@ class VideoScraperViewModel(
 
     private fun scrapeSeriesPosters(tasks: List<ScrapeTask>, apiKey: String, baseUrl: String) {
         viewModelScope.launch(Dispatchers.IO) {
+            syncLog(
+                "tmdb tasks start count=${tasks.size} full=${tasks.count { it.full }} " +
+                    "gap=${tasks.count { it.gapRetry }} incremental=${tasks.count { !it.full }}"
+            )
             val scrapedList = tasks.map { task ->
                 tmdbSemaphore.withPermit {
                     val series = task.series
@@ -1924,6 +2171,10 @@ class VideoScraperViewModel(
                         )
                     }
                     if (match != null) {
+                        syncLog(
+                            "tmdb hit seriesId=${series.id} tmdbId=${match.id} full=${task.full} " +
+                                "gapRetry=${task.gapRetry} newKeys=${task.newEpisodeKeys.size}"
+                        )
                         // 标题 = TMDB 原名 + 目录的季后缀（" 第一季"）；后缀没了就只用原名
                         var finalTitle = VideoSeasonTitle.withSeasonSuffix(
                             baseTitle = match.title,
@@ -2064,6 +2315,7 @@ class VideoScraperViewModel(
                             )
                         }
 
+                        val successSignature = buildSeriesFingerprint(newSeries.videos)
                         scrapedCache[series.id] = ScrapeCacheItem(
                             title = newSeries.title, category = newSeries.category, posterUrl = newSeries.posterUrl,
                             backdropUrl = newSeries.backdropUrl, overview = newSeries.overview, rating = newSeries.rating,
@@ -2071,7 +2323,7 @@ class VideoScraperViewModel(
                             episodeStills = newSeries.episodeStills, seasonEpisodeTitles = newSeries.seasonEpisodeTitles,
                             seasonEpisodeStills = newSeries.seasonEpisodeStills, groupName = newSeries.groupName,
                             isManuallyEdited = isEdited,
-                            fileListSignature = buildSeriesFingerprint(newSeries.videos),
+                            fileListSignature = successSignature,
                             cachedVideos = newSeries.videos,
                             seriesPath = oldCached?.seriesPath ?: series.id.substringBeforeLast("#", ""),
                             seasonOverrideByFid = oldCached?.seasonOverrideByFid ?: emptyMap(),
@@ -2079,6 +2331,13 @@ class VideoScraperViewModel(
                             scrapedAt = System.currentTimeMillis(),
                             // 整部重刮本身就是一次补标题尝试，两个时间一起记：补标题的节流只看 titleAttemptAt
                             titleAttemptAt = System.currentTimeMillis(),
+                            pendingVideos = emptyList(),
+                            pendingSignature = "",
+                            pendingReason = "",
+                            pendingAt = 0L,
+                            metadataAttemptSignature = successSignature,
+                            metadataAttemptAt = System.currentTimeMillis(),
+                            metadataAttemptSucceeded = true,
                             // 补缺口重试：这轮还缺就 +1（搜不到 TMDB 也算一次，防止无限重试）；
                             // 新增集/换片源引起的整部重刮则重新计数
                             gapAttempts = when {
@@ -2094,27 +2353,37 @@ class VideoScraperViewModel(
                         )
                         newSeries
                     } else {
+                        syncLog(
+                            "tmdb miss seriesId=${series.id} full=${task.full} " +
+                                "gapRetry=${task.gapRetry} preserveOldMetadata=true"
+                        )
                         val oldCached = scrapedCache[series.id]
+                        val missSignature = buildSeriesFingerprint(series.videos)
+                        val missAt = System.currentTimeMillis()
                         if (oldCached == null) {
                             scrapedCache[series.id] = ScrapeCacheItem(
                                 title = series.title, category = series.category, posterUrl = null, backdropUrl = null,
                                 overview = null, rating = null, groupName = series.groupName,
                                 isManuallyEdited = false,
-                                fileListSignature = buildSeriesFingerprint(series.videos),
+                                fileListSignature = missSignature,
                                 cachedVideos = series.videos,
-                                seriesPath = series.id.substringBeforeLast("#", "")
+                                seriesPath = series.id.substringBeforeLast("#", ""),
+                                metadataAttemptSignature = missSignature,
+                                metadataAttemptAt = missAt,
+                                metadataAttemptSucceeded = false
                             )
                         }
                         // 没搜到 TMDB（或没配 API key）时不能把旧标题丢掉：沿用手上缓存的标题/海报，避免整部剧变没标题
                         oldCached?.let { c ->
-                            // 补缺口重试但没搜到也要计数，否则会每 12 小时无限重试
-                            if (task.gapRetry) {
-                                scrapedCache[series.id] = c.copy(
-                                    scrapedAt = System.currentTimeMillis(),
-                                    titleAttemptAt = System.currentTimeMillis(),
-                                    gapAttempts = c.gapAttempts + 1
-                                )
-                            }
+                            scrapedCache[series.id] = c.copy(
+                                metadataAttemptSignature = missSignature,
+                                metadataAttemptAt = missAt,
+                                metadataAttemptSucceeded = false,
+                                // 补缺口重试但没搜到也要计数，否则会每 12 小时无限重试
+                                scrapedAt = if (task.gapRetry) missAt else c.scrapedAt,
+                                titleAttemptAt = if (task.gapRetry) missAt else c.titleAttemptAt,
+                                gapAttempts = if (task.gapRetry) c.gapAttempts + 1 else c.gapAttempts
+                            )
                             series.copy(
                                 title = c.title, category = c.category, posterUrl = c.posterUrl,
                                 backdropUrl = c.backdropUrl, overview = c.overview, rating = c.rating,
@@ -2128,6 +2397,7 @@ class VideoScraperViewModel(
                 }
             }
 
+            syncLog("tmdb tasks finished processed=${scrapedList.size}")
             saveScrapedCache()
 
             withContext(Dispatchers.Main) {
@@ -2796,6 +3066,8 @@ class VideoScraperViewModel(
                 byName[normalizeVideoName(v.name)] = targetSeason
             }
         }
+        val signature = buildSeriesFingerprint(series.videos)
+        val now = System.currentTimeMillis()
         return ScrapeCacheItem(
             title = series.title,
             category = series.category,
@@ -2811,7 +3083,7 @@ class VideoScraperViewModel(
             // 手改保存也写实时分组名，别让一次手动刮削又把系列分组固化成空
             groupName = series.groupName ?: old?.groupName,
             isManuallyEdited = true,
-            fileListSignature = buildSeriesFingerprint(series.videos),
+            fileListSignature = signature,
             cachedVideos = series.videos,
             seriesPath = old?.seriesPath ?: series.id.substringBeforeLast("#", ""),
             seasonOverrideByFid = byFid,
@@ -2825,7 +3097,14 @@ class VideoScraperViewModel(
             tmdbId = resultTmdbId?.takeIf { it > 0 } ?: old?.tmdbId ?: 0,
             // 手选季号同时记成剧级季号：网盘后来新增的集没有逐条记录，
             // 靠这个兜底才不会又被打回第 1 季、导致新集标题取不到
-            forcedSeason = targetSeason ?: old?.forcedSeason ?: 0
+            forcedSeason = targetSeason ?: old?.forcedSeason ?: 0,
+            pendingVideos = emptyList(),
+            pendingSignature = "",
+            pendingReason = "",
+            pendingAt = 0L,
+            metadataAttemptSignature = signature,
+            metadataAttemptAt = now,
+            metadataAttemptSucceeded = true
         )
     }
 
@@ -2845,6 +3124,8 @@ class VideoScraperViewModel(
 
     fun playVideo(context: Context, series: MediaSeries, file: QuarkFile) {
         peerLinkFid = null
+        // 登记「这一集正在播」，删除下载时要避开它
+        VideoOffline.markPlaying(file.fid)
         val realSeries = if (series.id.startsWith("temp_")) {
             _uiState.value.seriesList.find { s -> s.videos.any { it.fid == file.fid } } ?: series
         } else series
@@ -2902,6 +3183,23 @@ class VideoScraperViewModel(
         } else {
             _uiState.update { it.copy(playUrl = null, playTitle = titleText, currentSeries = realSeries, currentPlayFile = file, pendingPlayFid = null, isDirectPlay = false) }
         }
+
+        // 这一集手机里已经有完整文件：直接读本地，不去解析直链（断网也能看）
+        val offlineFile = VideoOffline.localFile(file.fid)
+        if (offlineFile != null) {
+            _uiState.update { it.copy(playUrl = "file://" + offlineFile.absolutePath, currentPlayFile = file, pendingPlayFid = null) }
+            return
+        }
+        // 记录是「已下载」但文件没了（被清理/手动删了）：清掉这条记录，退回在线播，提示一次
+        if (VideoOffline.find(file.fid)?.status == OfflineEpisode.Status.DONE) {
+            VideoOffline.removeOne(file.fid)
+            android.widget.Toast.makeText(
+                context.applicationContext,
+                "本地文件已删除，改成在线播放",
+                android.widget.Toast.LENGTH_SHORT
+            ).show()
+        }
+
         val requestToken = ++playRequestToken
 
         viewModelScope.launch {
@@ -2918,15 +3216,22 @@ class VideoScraperViewModel(
             } else {
                 val detail = lastQuarkError ?: "未知错误"
                 stopPlaying()
+                // 解析失败要把屏幕转回竖屏：以前在点播放时就先切成横屏，
+                // 失败后没人复位，用户只能杀掉 App 才能转回来。
                 withContext(Dispatchers.Main) {
-                    AlertDialog.Builder(context)
-                        .setTitle("获取原画直链失败")
-                        .setMessage(detail)
-                        .setPositiveButton("确定", null)
-                        .show()
+                    (context as? android.app.Activity)?.let {
+                        if (!it.isInMultiWindowMode) {
+                            it.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                        }
+                    }
                 }
+                _uiState.update { it.copy(directPlayError = detail) }
             }
         }
+    }
+
+    fun dismissDirectPlayError() {
+        _uiState.update { it.copy(directPlayError = null) }
     }
 
     private fun matchTitleKey(title: String): String =
@@ -3237,6 +3542,8 @@ class VideoScraperViewModel(
 
     fun stopPlaying() {
         _uiState.update { it.copy(playUrl = null, playTitle = null, currentPlayFile = null, pendingPlayFid = null, isDirectPlay = false) }
+        // 离开播放页：排队等删的下载文件这时再删
+        VideoOffline.markPlaying(null)
     }
 
     fun clearRecentWatched() {
@@ -3357,6 +3664,8 @@ data class VideoUiState(
     val isLoading: Boolean = true,
     val isScraping: Boolean = false, 
     val errorMsg: String? = null,
+    /** 原画直链解析失败详情；由 App 内统一弹窗展示，避免使用系统 AlertDialog。 */
+    val directPlayError: String? = null,
     val fileList: List<QuarkFile> = emptyList(),
     val isLibraryMode: Boolean = true,
     val selectedLibraryFids: Set<String> = emptySet(),

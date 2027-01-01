@@ -103,6 +103,13 @@ object CoverFileCache {
         maybeTrim()
     }
 
+    fun sizeBytes(): Long {
+        if (!cacheDir.exists()) return 0L
+        return cacheDir.walkTopDown()
+            .filter { it.isFile }
+            .sumOf { it.length() }
+    }
+
     /** 设置页"清除封面缓存"调用 */
     fun clear() {
         try {

@@ -1,9 +1,9 @@
 <resources>
     <!--App-->
-    <string name="app_name">阅影</string>
-    <string name="app_name_a">阅影·A</string>
-    <string name="receiving_shared_label">阅影 · 搜索</string>
-    <string name="tip_perm_request_storage">阅影需要访问存储卡权限，请前往“设置”—“应用权限”，打开所需权限</string>
+    <string name="app_name">糯团</string>
+    <string name="app_name_a">糯团·A</string>
+    <string name="receiving_shared_label">糯团 · 搜索</string>
+    <string name="tip_perm_request_storage">糯团需要访问存储卡权限，请前往“设置”—“应用权限”，打开所需权限</string>
 
     <!--Other-->
     <string name="menu_backup">Home</string>
@@ -2057,7 +2057,7 @@
     <string name="content_quality_stage_excluding">排除</string>
     <string name="download_cache_config">下载与缓存</string>
     <string name="http_cache">HTTP缓存</string>
-    <string name="cover_cache">封面缓存</string>
+    <string name="cover_cache">封面与影视图片</string>
     <string name="manga_cache">漫画缓存</string>
     <string name="cache_size_mb">%1$.1f MB</string>
     <string name="download_setting">下载</string>

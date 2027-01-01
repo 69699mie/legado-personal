@@ -175,19 +175,31 @@ enum class HttpCacheType(val dirName: String, val maxSize: Long) {
 }
 
 fun getHttpCacheSize(type: HttpCacheType): Long {
-    val dir = File(appCtx.cacheDir, type.dirName)
-    if (!dir.exists()) return 0
-    return dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+    val httpDir = File(appCtx.cacheDir, type.dirName)
+    val httpSize = if (httpDir.exists()) {
+        httpDir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+    } else {
+        0L
+    }
+    return when (type) {
+        // 书籍封面和影视海报都有 filesDir 持久缓存；设置页展示的体积要包含它们，
+        // 否则用户会看到“缓存只有几 MB，但应用数据里图片目录很大”。
+        HttpCacheType.COVER -> httpSize +
+            io.legado.app.help.coil.CoverFileCache.sizeBytes() +
+            io.legado.app.help.coil.VideoImageCache.sizeBytes()
+        HttpCacheType.MANGA -> httpSize
+    }
 }
 
 fun clearHttpCache(type: HttpCacheType) {
     when (type) {
-        // 设置页“封面缓存”条目同时清掉持久化封面文件缓存（CoverFileCache，
-        // 位于 filesDir/cover_cache，不在“清除缓存”目录扫描范围内），
-        // 保证用户能彻底删除封面数据腾空间。
+        // 设置页“封面/影视图片”条目同时清掉持久化图片缓存：
+        // CoverFileCache 位于 filesDir/cover_cache，VideoImageCache 位于
+        // filesDir/video_image_cache，均不在普通 cacheDir 扫描范围内。
         HttpCacheType.COVER -> {
             okHttpClient.cache?.delete()
             io.legado.app.help.coil.CoverFileCache.clear()
+            io.legado.app.help.coil.VideoImageCache.clear()
         }
         HttpCacheType.MANGA -> okHttpClientManga.cache?.delete()
     }

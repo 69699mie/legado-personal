@@ -16,7 +16,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.People
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -31,6 +30,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -41,6 +41,7 @@ import io.legado.app.help.watchparty.PartyMember
 import io.legado.app.help.watchparty.WatchPartyConfig
 import io.legado.app.help.watchparty.WatchPartySession
 import io.legado.app.help.watchparty.WatchPartyState
+import io.legado.app.R
 import io.legado.app.ui.widget.components.modalBottomSheet.AppModalBottomSheet
 
 private val partyBg = Color(0xCC111111)
@@ -84,7 +85,13 @@ fun WatchPartyHud(
                     ),
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(Icons.Filled.People, contentDescription = "一起看（长按复制邀请码）", tint = Color.White)
+                Icon(
+                    painter = painterResource(R.drawable.ic_video_watch_party),
+                    contentDescription = "一起看（长按复制邀请码）",
+                    tint = Color.White,
+                    // 该图形内部留白较多，按视觉重量比横竖屏图标略放大 2dp。
+                    modifier = Modifier.size(26.dp)
+                )
             }
             // 角标（红=待审批、绿=在线人数）按用户要求整个去掉：入口只用底色深浅表示是否在房间里
         }

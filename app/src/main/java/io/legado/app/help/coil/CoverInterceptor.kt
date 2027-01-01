@@ -71,6 +71,42 @@ class CoverInterceptor(
         val data = request.data
 
         val fileOwner = request.extras[CoverExtras.MangaFileOwner]
+
+        // 漫画阅读器当前页/预取请求显式不传 fileOwner，以避免在线浏览被读穿透落盘；
+        // 但已经由下载服务保存的有效图片仍应只读命中，否则断网或 Coil 临时缓存被清理后会重复走网络。
+        if (fileOwner == null && request.extras[CoverExtras.Manga] == true &&
+            data is String && (data.isAbsUrl() || data.startsWith("data:", true)) &&
+            !data.startsWith("file:", true) && !data.startsWith("content:", true)
+        ) {
+            val cachedImage = withContext(Dispatchers.IO) {
+                BookHelp.acquireCachedReadingImage(
+                    request.extras[CoverExtras.MangaBookUrl],
+                    data,
+                )
+            }
+            if (cachedImage != null) {
+                val (localFile, lease) = cachedImage
+                try {
+                    val version = "${localFile.length()}:${localFile.lastModified()}"
+                    val memoryKey = "${request.memoryCacheKey ?: data}:offline:$version"
+                    val localRequest = request.newBuilder()
+                        .data(localFile)
+                        .memoryCacheKey(memoryKey)
+                        .placeholderMemoryCacheKey(memoryKey)
+                        .diskCachePolicy(CachePolicy.DISABLED)
+                        .build()
+                    val result = boundedChain.withRequest(localRequest).proceed()
+                    return if (result is SuccessResult && result.dataSource == DataSource.MEMORY_CACHE) {
+                        result.copy(request = result.request.newBuilder().crossfade(false).build())
+                    } else {
+                        result
+                    }
+                } finally {
+                    withContext(Dispatchers.IO) { lease.close() }
+                }
+            }
+        }
+
         // 分页与条漫在线页复用同一原图；本地漫画与 content/file URI 保持平台加载器。
         if (fileOwner != null && data is String &&
             (data.isAbsUrl() || data.startsWith("data:", true)) &&
