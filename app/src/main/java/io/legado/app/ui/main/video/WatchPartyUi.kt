@@ -57,7 +57,7 @@ private val partyLine = Color(0xFFE6E7EB)
 @Composable
 fun WatchPartyHud(
     modifier: Modifier = Modifier,
-    buttonSize: Dp = 48.dp,
+    buttonSize: Dp = 46.dp,
     state: WatchPartyState,
     onOpenSettings: () -> Unit,
 ) {

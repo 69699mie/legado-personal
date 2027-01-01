@@ -2548,7 +2548,7 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
     val controlsPanelBottomPad = if (isLandscape) 14.dp else 12.dp
     // 横屏播放器 HUD 统一横向安全边距：顶栏、侧键栏、底部控制区共用同一条视觉网格。
     val landscapeHudHorizontalPadding = 46.dp
-    val landscapeHudCircleButtonSize = 46.dp
+    val hudCircleButtonSize = 46.dp
     val gesturePadBottom = if (controlsShown && controlsPanelHeightPx > 0) {
         with(controlsDensity) { controlsPanelHeightPx.toDp() } + controlsPanelBottomPad
     } else 0.dp
@@ -2970,11 +2970,11 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
             Box(modifier = Modifier.fillMaxSize()) {
                 Column(modifier = Modifier.align(Alignment.CenterStart).padding(start = if (isLandscape) landscapeHudHorizontalPadding else 24.dp), verticalArrangement = Arrangement.spacedBy(30.dp)) {
                     Surface(color = Color.White.copy(alpha = 0.1f), shape = CircleShape, border = BorderStroke(1.dp, Color.White.copy(alpha = 0.2f))) {
-                        IconButton(onClick = { if (isLandscape) activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT else activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE }, modifier = Modifier.size(if (isLandscape) landscapeHudCircleButtonSize else 48.dp)) { Icon(painter = painterResource(R.drawable.ic_video_orientation), contentDescription = "旋转屏幕", tint = Color.White, modifier = Modifier.size(24.dp)) }
+                        IconButton(onClick = { if (isLandscape) activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT else activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE }, modifier = Modifier.size(hudCircleButtonSize)) { Icon(painter = painterResource(R.drawable.ic_video_orientation), contentDescription = "旋转屏幕", tint = Color.White, modifier = Modifier.size(24.dp)) }
                     }
                     // 一起看入口：和旋转按钮同一套圆形样式，建房后按钮右上角挂人数/待审批角标
                     WatchPartyHud(
-                        buttonSize = if (isLandscape) landscapeHudCircleButtonSize else 48.dp,
+                        buttonSize = hudCircleButtonSize,
                         state = partyState,
                         onOpenSettings = { showPartyPanel = true },
                     )
@@ -2997,7 +2997,7 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
                                     safeActivity.window.decorView.post { val success = safeActivity.enterPictureInPictureMode(paramsBuilder.build()); if (success) isInPip.value = true else playerToastMessage = "画中画启动失败，请检查系统权限是否已开启" }
                                 } catch (e: Exception) { playerToastMessage = "画中画启动异常：${e.message ?: "权限被系统拦截"}" }
                             } else playerToastMessage = "Android 8.0 及以上才支持画中画"
-                        }, modifier = Modifier.size(if (isLandscape) landscapeHudCircleButtonSize else 48.dp)) {
+                        }, modifier = Modifier.size(hudCircleButtonSize)) {
                             Icon(
                                 painter = painterResource(R.drawable.ic_video_pip),
                                 contentDescription = "画中画",
@@ -3007,7 +3007,7 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
                         }
                     }
                     Surface(color = Color.White.copy(alpha = 0.1f), shape = CircleShape, border = BorderStroke(1.dp, Color.White.copy(alpha = 0.2f))) {
-                        IconButton(onClick = { isLocked = true; showControls = false; showUnlockIcon = true }, modifier = Modifier.size(if (isLandscape) landscapeHudCircleButtonSize else 48.dp)) {
+                        IconButton(onClick = { isLocked = true; showControls = false; showUnlockIcon = true }, modifier = Modifier.size(hudCircleButtonSize)) {
                             Icon(
                                 painter = painterResource(R.drawable.ic_video_lock),
                                 contentDescription = "锁定",
