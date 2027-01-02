@@ -89,6 +89,7 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -4015,6 +4016,7 @@ fun MediaDetailScreen(
 
                     LazyVerticalGrid(
                         state = allEpisodesGridState,
+                        modifier = Modifier.weight(1f),
                         columns = GridCells.Fixed(4),
                         contentPadding = PaddingValues(top = 8.dp, bottom = 12.dp),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -4075,6 +4077,11 @@ fun MediaDetailScreen(
                                         fontWeight = if (isCurrent || picked) FontWeight.Bold else FontWeight.Medium,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
+                                        autoSize = TextAutoSize.StepBased(
+                                            minFontSize = 10.sp,
+                                            maxFontSize = 14.sp,
+                                            stepSize = 0.5.sp,
+                                        ),
                                         modifier = Modifier.padding(horizontal = 8.dp),
                                     )
                                 }

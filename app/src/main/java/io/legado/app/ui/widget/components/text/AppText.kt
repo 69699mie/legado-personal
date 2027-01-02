@@ -2,6 +2,7 @@ package io.legado.app.ui.widget.components.text
 
 
 import androidx.compose.foundation.text.BasicText
+import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -37,6 +38,7 @@ fun AppText(
     minLines: Int = 1,
     onTextLayout: ((TextLayoutResult) -> Unit)? = null,
     style: TextStyle? = null,
+    autoSize: TextAutoSize? = null,
 ) {
     val baseStyle = style ?: LegadoTheme.typography.bodyMedium
 
@@ -64,7 +66,8 @@ fun AppText(
         overflow = overflow,
         softWrap = softWrap,
         maxLines = maxLines,
-        minLines = minLines
+        minLines = minLines,
+        autoSize = autoSize,
     )
 }
 
