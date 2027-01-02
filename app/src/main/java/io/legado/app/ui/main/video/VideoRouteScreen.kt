@@ -2531,10 +2531,9 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
     // 底部控制面板的实测高度（像素）：手势层的底部让位按它算，不再用写死的 128/236dp
     var controlsPanelHeightPx by remember { mutableIntStateOf(0) }
 
-    // 手势层单独做成一个覆盖层：放在视频之上、控制条之下。
-    // 之前把 pointerInput 直接挂在根 Box 上，会跟底下的按钮抢事件，导致倍速/暂停/选集全点不动。
-    // 修法：控制条显示时，用 padding 把顶部工具栏、底部控制面板、左右侧边按钮这三块区域从手势层里挖掉，
-    // 只让中间视频区接收手势。这样按钮能正常点击，同时中间点空白收起控制条、双击快进、上下滑音量亮度都还在。
+    // 手势层拆成「外层点击/双击」和「内层滑动」：
+    // 顶部、底部避让对两类手势同时生效；横屏双击层不再左右内缩，保证按完整屏宽的 1/4、1/2、1/4 判定。
+    // 滑动层仍保留原来的左右避让和 size 基准，避免改变已验证的亮度/音量/横向拖进度手感。
     val controlsShown = showControls && !isLocked && !isInPip.value
     val gesturePadH = if (controlsShown) 64.dp else 0.dp
     val gesturePadTop = if (controlsShown) 60.dp else 0.dp
@@ -2552,8 +2551,13 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
     val gesturePadBottom = if (controlsShown && controlsPanelHeightPx > 0) {
         with(controlsDensity) { controlsPanelHeightPx.toDp() } + controlsPanelBottomPad
     } else 0.dp
-    val gestureLayer = Modifier.fillMaxSize()
-        .padding(start = gesturePadH, end = gesturePadH, top = gesturePadTop, bottom = gesturePadBottom)
+    val gestureContainerModifier = Modifier.fillMaxSize()
+        .padding(top = gesturePadTop, bottom = gesturePadBottom)
+    // 竖屏沿用旧的整体左右内缩；横屏只让滑动层保留该内缩，双击层使用完整宽度。
+    val tapGestureHorizontalPadding = if (isLandscape) 0.dp else gesturePadH
+    val dragGestureHorizontalPadding = if (isLandscape) gesturePadH else 0.dp
+    val dragGestureLayer = Modifier.fillMaxSize()
+        .padding(start = dragGestureHorizontalPadding, end = dragGestureHorizontalPadding)
         .pointerInput(isLocked, isInPip.value, showControls) {
         if (isLocked || isInPip.value) { if (isLocked && !isInPip.value) detectTapGestures(onTap = { showUnlockIcon = true }); return@pointerInput }
         var gestureMode = ""; var startX = 0f; var startY = 0f; var startPos = 0L; var startBrightness = 0f; var startVolume = 0
@@ -2645,7 +2649,11 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
                 gestureMode = ""; gestureType = ""; isDraggingSeekBar = false
             }
         )
-    }.pointerInput(isLocked, showControls, showSettingsPanel, showEpisodeDrawer, isInPip.value) {
+    }
+
+    val tapGestureLayer = Modifier.fillMaxSize()
+        .padding(start = tapGestureHorizontalPadding, end = tapGestureHorizontalPadding)
+        .pointerInput(isLocked, showControls, showSettingsPanel, showEpisodeDrawer, isInPip.value) {
         // 控制条显示时不要抢点击：底部倍速/暂停/选集都在这个全屏手势层下面，
         // 之前 detectTapGestures 会把点击消费掉，导致这些按钮全部没反应。
         if (isLocked || showSettingsPanel || showEpisodeDrawer || isInPip.value) return@pointerInput
@@ -2662,6 +2670,7 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
                     seekMsgAt = nowMs
                     return seekMsgAccumSec
                 }
+                // 横屏 tapGestureLayer 不做横向内缩，因此这里按完整屏宽切成 1/4、1/2、1/4。
                 when {
                     offset.x < size.width * 0.25f -> {
                         exoPlayer.seekTo((exoPlayer.currentPosition - 10000).coerceAtLeast(0))
@@ -2722,8 +2731,13 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
             }
         }, modifier = Modifier.fillMaxSize(), update = { view -> view.useController = false })
 
-        // 透明手势层：压在视频上、控制条下；控制条自己消费点击，空白处才走单击/双击/滑动
-        Box(modifier = gestureLayer)
+        // 透明手势层：压在视频上、控制条下；控制条自己消费点击，空白处才走单击/双击/滑动。
+        // 外层处理点击/双击，内层处理滑动，使横屏双击热区使用完整宽度而不改变滑动层基准。
+        Box(modifier = gestureContainerModifier) {
+            Box(modifier = tapGestureLayer) {
+                Box(modifier = dragGestureLayer)
+            }
+        }
 
         // 网络异常小提示：重试 3 次仍失败才出现，点一下就地重连；不弹窗、不遮画面（用户定稿）
         AnimatedVisibility(
