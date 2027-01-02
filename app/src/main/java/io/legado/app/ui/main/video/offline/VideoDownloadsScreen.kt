@@ -27,6 +27,7 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Surface
@@ -67,6 +68,8 @@ fun VideoDownloadsScreen(
     embedded: Boolean = false,
     modifier: Modifier = Modifier,
     onBack: () -> Unit,
+    onPlayEpisode: (OfflineEpisode) -> Unit = {},
+    launchingFid: String? = null,
 ) {
     val all by VideoOffline.items.collectAsStateWithLifecycle()
     // 全部入口的内部两级导航：null = 剧卡片列表，否则进该剧分集页
@@ -82,7 +85,9 @@ fun VideoDownloadsScreen(
                     title = seriesTitle,
                     items = all.filter { it.seriesTitle == seriesTitle },
                     embedded = false,
+                    launchingFid = launchingFid,
                     onBack = onBack,
+                    onPlayEpisode = onPlayEpisode,
                 )
                 openSeries == null -> SeriesGroupList(
                     all = all,
@@ -98,7 +103,9 @@ fun VideoDownloadsScreen(
                             title = openTitle,
                             items = all.filter { it.seriesTitle == openTitle },
                             embedded = embedded,
+                            launchingFid = launchingFid,
                             onBack = { openSeries = null },
+                            onPlayEpisode = onPlayEpisode,
                         )
                     }
                 }
@@ -272,7 +279,9 @@ private fun SeriesDetailView(
     title: String,
     items: List<OfflineEpisode>,
     embedded: Boolean,
+    launchingFid: String?,
     onBack: () -> Unit,
+    onPlayEpisode: (OfflineEpisode) -> Unit,
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val running = items.filter {
@@ -372,9 +381,11 @@ private fun SeriesDetailView(
                     ep = ep,
                     editing = editing,
                     checked = selected.contains(ep.fid),
+                    launching = launchingFid == ep.fid,
                     onToggle = {
                         if (selected.contains(ep.fid)) selected.remove(ep.fid) else selected.add(ep.fid)
                     },
+                    onPlay = { onPlayEpisode(ep) },
                     onLongClick = {
                         editing = true
                         if (!selected.contains(ep.fid)) selected.add(ep.fid)
@@ -485,7 +496,9 @@ private fun DoneRow(
     ep: OfflineEpisode,
     editing: Boolean,
     checked: Boolean,
+    launching: Boolean,
     onToggle: () -> Unit,
+    onPlay: () -> Unit,
     onLongClick: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -493,7 +506,8 @@ private fun DoneRow(
         modifier = Modifier
             .fillMaxWidth()
             .combinedClickable(
-                onClick = { if (editing) onToggle() },
+                enabled = !launching,
+                onClick = { if (editing) onToggle() else onPlay() },
                 onLongClick = onLongClick,
             )
             .padding(horizontal = 16.dp, vertical = 8.dp),
@@ -516,11 +530,35 @@ private fun DoneRow(
             )
         }
         if (!editing) {
+            if (launching) {
+                Box(
+                    modifier = Modifier
+                        .size(48.dp)
+                        .padding(12.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(22.dp),
+                        strokeWidth = 2.dp,
+                        color = Color(0xFF333333),
+                    )
+                }
+            } else {
+                IconButton(onClick = onPlay) {
+                    Icon(
+                        imageVector = Icons.Default.PlayArrow,
+                        contentDescription = "播放 ${ep.epTitle}",
+                        tint = Color(0xFF333333),
+                    )
+                }
+            }
             AppText(
                 text = "删除",
                 style = androidx.compose.material3.MaterialTheme.typography.bodyMedium,
                 color = Color(0xFFD32F2F),
-                modifier = Modifier.clickable { onDelete() }.padding(horizontal = 8.dp, vertical = 6.dp),
+                modifier = Modifier
+                    .clickable(enabled = !launching) { onDelete() }
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
             )
         }
     }

@@ -118,6 +118,7 @@ import io.legado.app.ui.book.readaloud.morph.LocalReadAloudMorph
 import io.legado.app.ui.book.readaloud.morph.rememberReadAloudMorphState
 import io.legado.app.ui.book.readaloud.player.ReadAloudPlayerViewModel
 import io.legado.app.ui.main.bookshelf.BookshelfCoverPreloader
+import io.legado.app.ui.main.video.LocalVideoPlayerViewModel
 import io.legado.app.ui.main.video.VideoScraperViewModel
 import io.legado.app.ui.theme.LocalAppUiConfiguration
 import io.legado.app.ui.widget.components.privacy.PrivateAppStartGate
@@ -445,6 +446,7 @@ open class MainActivity : BaseComposeActivity(), AudioPlay.CallBack {
                 PrivateAppStartGate {
                     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
                         Box(Modifier.fillMaxSize().playerUnderlaySemantics(playerVisible || morphPresent)) {
+                            CompositionLocalProvider(LocalVideoPlayerViewModel provides videoViewModel) {
                             NavDisplay(
                                 backStack = backStack,
                                 sharedTransitionScope = this@SharedTransitionLayout,
@@ -479,6 +481,7 @@ open class MainActivity : BaseComposeActivity(), AudioPlay.CallBack {
                                     capsuleAnchorPreview = capsuleAnchorPreview
                                 )
                             )
+                            }
                         }
                         CompositionLocalProvider(LocalReadAloudMorph provides readAloudMorph.takeIf { !useHomeCapsule && (playerVisible || readAloudMorph.progress.isRunning) }) {
                             ReadAloudShellHost(

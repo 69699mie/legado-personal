@@ -51,7 +51,9 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.apache.commons.text.similarity.JaccardSimilarity
 import org.koin.core.context.GlobalContext
@@ -389,6 +391,7 @@ object BookHelp {
         concurrency: Int = cacheGateway.currentSettings.threadCount,
         onProgress: (suspend (completed: Int, total: Int) -> Unit)? = null,
         explicitDownload: Boolean = false,
+        imageDownloadGate: Semaphore? = null,
     ): Int = coroutineScope {
         val imageUrls = flowImages(bookChapter, content).toList()
         val total = imageUrls.size
@@ -398,12 +401,19 @@ object BookHelp {
         var completed = 0
         var failures = 0
         imageUrls.asFlow().onEachParallel(concurrency) { mSrc ->
-            val ok = saveImage(
-                bookSource, book, mSrc, bookChapter,
-                explicitDownloadChapter = if (explicitDownload) {
-                    "${bookChapter.index}.${MD5Utils.md5Encode16(bookChapter.url)}"
-                } else null,
-            )
+            val downloadImage: suspend () -> Boolean = {
+                saveImage(
+                    bookSource, book, mSrc, bookChapter,
+                    explicitDownloadChapter = if (explicitDownload) {
+                        "${bookChapter.index}.${MD5Utils.md5Encode16(bookChapter.url)}"
+                    } else null,
+                )
+            }
+            val ok = if (imageDownloadGate != null) {
+                imageDownloadGate.withPermit { downloadImage() }
+            } else {
+                downloadImage()
+            }
             progressMutex.withLock {
                 if (!ok) failures++
                 completed++
@@ -631,6 +641,13 @@ object BookHelp {
     fun countCachedChapters(book: Book): Int {
         return appDb.bookChapterDao.getChapterList(book.bookUrl).count { chapter ->
             chapter.isVolume || isChapterCacheComplete(book, chapter)
+        }
+    }
+
+    /** 缓存管理只统计用户显式下载的漫画章节，在线浏览产生的临时图片不计入。 */
+    fun countExplicitCachedChapters(book: Book): Int {
+        return appDb.bookChapterDao.getChapterList(book.bookUrl).count { chapter ->
+            chapter.isVolume || hasExplicitImageContent(book, chapter)
         }
     }
 

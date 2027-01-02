@@ -12,6 +12,7 @@ import io.legado.app.domain.usecase.CacheBookChaptersUseCase
 import io.legado.app.domain.usecase.ClearBookCacheUseCase
 import io.legado.app.help.book.BookHelp
 import io.legado.app.help.book.isAudio
+import io.legado.app.help.book.isImage
 import io.legado.app.help.book.isLocal
 import io.legado.app.help.book.isNotShelf
 import io.legado.app.model.CacheBook
@@ -80,6 +81,12 @@ data class BookCacheChapterItem(
     val downloadProgress: Float? = null,
     val progressLabel: String? = null,
 )
+
+/** 缓存管理只承载已缓存内容和下载任务，不把整本目录中的未缓存章节铺出来。 */
+internal fun shouldShowCacheChapter(item: BookCacheChapterItem): Boolean {
+    return item.isCached || item.isWaiting || item.isDownloading ||
+        item.isPaused || item.isError
+}
 
 sealed interface BookCacheManageIntent {
     data object Initialize : BookCacheManageIntent
@@ -447,7 +454,12 @@ class BookCacheManageViewModel(
         val errorIndices = errorIndices(book.bookUrl)
         val totalCount = repository.getChapterCount(book.bookUrl)
         val cachedFileCount = cacheFiles.count { it.endsWith(".nb") }
-        val cachedCount = min(BookHelp.countCachedChapters(book), totalCount)
+        val cachedChapterCount = if (book.isImage) {
+            BookHelp.countExplicitCachedChapters(book)
+        } else {
+            BookHelp.countCachedChapters(book)
+        }
+        val cachedCount = min(cachedChapterCount, totalCount)
         if (totalCount == 0 && cacheFiles.isEmpty() && waitingCount == 0 && downloadingCount == 0 && pausedCount == 0 && !book.isNotShelf) {
             return null
         }
@@ -492,6 +504,7 @@ class BookCacheManageViewModel(
             val isCached = when {
                 chapter.isVolume -> true
                 isDownloading -> false
+                book.isImage -> BookHelp.hasExplicitImageContent(book, bookChapter)
                 else -> BookHelp.isChapterCacheComplete(book, bookChapter)
             }
             val chapterProgress = bookState?.chapterProgress?.get(chapter.index)
@@ -511,7 +524,7 @@ class BookCacheManageViewModel(
                 downloadProgress = downloadProgress,
                 progressLabel = progressLabel,
             )
-        }
+        }.filter(::shouldShowCacheChapter)
     }
 
     private fun chapterProgressUi(

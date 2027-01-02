@@ -54,6 +54,7 @@ class DefaultMangaReaderSession(
     private var prefetchCount = 0
     private var prefetchJob: Job? = null
     private val prefetchKeys = mutableSetOf<String>()
+    private val offlinePrefetchKeys = mutableSetOf<String>()
 
     init {
         sessionScope.launch {
@@ -141,6 +142,8 @@ class DefaultMangaReaderSession(
 
     private suspend fun open(command: MangaSessionCommand.Open) {
         resetLoadScope()
+        prefetchKeys.clear()
+        offlinePrefetchKeys.clear()
         presentationJob?.cancel()
         cancelScheduledProgressPersist()
         val old = _state.value
@@ -246,9 +249,25 @@ class DefaultMangaReaderSession(
     }
 
     private fun prefetch(chapterIndex: Int) {
-        // 💡 方案 A 终极防线：彻底斩断实体离线下载！
-        // 无论 DataRepository 有没有拦截，在底层 Session 直接返回。
-        return
+        val state = _state.value
+        val book = state.book ?: return
+        if (prefetchCount <= 0 || book.isLocal) return
+        val targets = (1..prefetchCount)
+            .map { chapterIndex + it }
+            .filter { it in 0 until state.chapterCount }
+        if (targets.isEmpty()) return
+
+        sessionScope.launch(ioDispatcher) {
+            // 等当前章首屏请求先发出，避免自动缓存和正在阅读的图片抢连接。
+            delay(PREFETCH_DELAY_MS)
+            if (_state.value.chapterIndex != chapterIndex) return@launch
+            targets.forEach { target ->
+                val key = "${book.bookUrl}#$target"
+                if (offlinePrefetchKeys.add(key)) {
+                    dataGateway.prefetchChapter(book.bookUrl, target)
+                }
+            }
+        }
     }
 
     /**
@@ -446,6 +465,8 @@ class DefaultMangaReaderSession(
             withContext(ioDispatcher) { dataGateway.pause(it.bookUrl, it.inBookshelf) }
         }
         withContext(ioDispatcher) { dataGateway.releaseAllChapterResources() }
+        prefetchKeys.clear()
+        offlinePrefetchKeys.clear()
         commands.close()
         sessionScope.cancel()
     }

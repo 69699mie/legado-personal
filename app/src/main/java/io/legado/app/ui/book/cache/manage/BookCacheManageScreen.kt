@@ -28,6 +28,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -52,6 +53,7 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import io.legado.app.R
 import io.legado.app.data.entities.BookGroup
+import io.legado.app.ui.main.video.LocalVideoPlayerViewModel
 import io.legado.app.ui.main.video.offline.VideoDownloadsScreen
 import io.legado.app.ui.theme.LegadoTheme
 import io.legado.app.ui.theme.adaptiveContentPadding
@@ -75,6 +77,7 @@ import io.legado.app.ui.widget.components.topbar.DynamicTopAppBar
 import io.legado.app.ui.widget.components.topbar.GlassTopAppBarDefaults
 import io.legado.app.ui.widget.components.topbar.TopBarActionButton
 import io.legado.app.utils.toastOnUi
+import kotlinx.coroutines.launch
 import org.koin.androidx.compose.koinViewModel
 
 private data class BookCacheManageListState(
@@ -117,6 +120,10 @@ private fun BookCacheManageScreen(
     onIntent: (BookCacheManageIntent) -> Unit,
 ) {
     val scrollBehavior = GlassTopAppBarDefaults.defaultScrollBehavior()
+    val context = LocalContext.current
+    val videoViewModel = LocalVideoPlayerViewModel.current
+    val uiScope = rememberCoroutineScope()
+    var launchingVideoFid by remember { mutableStateOf<String?>(null) }
     var pendingDeleteBook by remember { mutableStateOf<BookCacheBookItem?>(null) }
     var pendingDeleteChapter by remember { mutableStateOf<Pair<BookCacheBookItem, BookCacheChapterItem>?>(null) }
     var isSearchMode by remember { mutableStateOf(false) }
@@ -264,8 +271,24 @@ private fun BookCacheManageScreen(
                 VideoDownloadsScreen(
                     seriesTitle = null,
                     embedded = true,
+                    launchingFid = launchingVideoFid,
                     modifier = Modifier.fillMaxSize().weight(1f),
-                    onBack = {}
+                    onBack = {},
+                    onPlayEpisode = { episode ->
+                        if (launchingVideoFid != null) return@VideoDownloadsScreen
+                        launchingVideoFid = episode.fid
+                        uiScope.launch {
+                            val started = runCatching {
+                                videoViewModel.playOfflineEpisode(episode.fid)
+                            }.getOrDefault(false)
+                            launchingVideoFid = null
+                            if (started) {
+                                onBackClick()
+                            } else {
+                                context.toastOnUi("本地视频文件不存在，可能已被清理")
+                            }
+                        }
+                    }
                 )
             } else if (state.isLoading) {
                 Column(

@@ -5,7 +5,10 @@ import io.legado.app.data.entities.Book
 import io.legado.app.data.entities.BookChapter
 import io.legado.app.data.entities.BookSource
 import io.legado.app.exception.NoStackTraceException
+import android.os.SystemClock
+import android.util.Log
 import io.legado.app.help.book.BookHelp
+import io.legado.app.help.book.isImage
 import io.legado.app.help.coroutine.Coroutine
 import io.legado.app.model.webBook.WebBook
 import kotlinx.coroutines.CoroutineScope
@@ -14,6 +17,14 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlin.coroutines.CoroutineContext
 
 class CacheDownloadRepository {
+
+    companion object {
+        private const val TAG = "MangaCacheSpeed"
+        // 漫画源多为单图请求，参考同类下载器的保守经验：章内 3 路、进程总闸 6 路。
+        // 过高容易触发图床限流/连接竞争，过低则在高延迟移动网络下吞吐不足。
+        private const val MANGA_CHAPTER_IMAGE_CONCURRENCY = 3
+        private val mangaImageDownloadGate = Semaphore(6)
+    }
 
     fun getChapter(bookUrl: String, index: Int): BookChapter? {
         return appDb.bookChapterDao.getChapter(bookUrl, index)
@@ -49,9 +60,33 @@ class CacheDownloadRepository {
         onProgress: (suspend (completed: Int, total: Int) -> Unit)? = null,
         explicitDownload: Boolean = false,
     ) {
+        val contentStartedAt = SystemClock.elapsedRealtime()
         val content = BookHelp.getContent(book, chapter)
             ?: throw NoStackTraceException("${book.name} ${chapter.title} 图片缓存未完成：缺少正文")
-        val failures = BookHelp.saveImages(bookSource, book, chapter, content, 1, onProgress, explicitDownload)
+        val contentElapsedMs = SystemClock.elapsedRealtime() - contentStartedAt
+        val isManga = book.isImage
+        val imageCount = if (isManga) BookHelp.countImagesInContent(chapter, content) else 0
+        val startedAt = SystemClock.elapsedRealtime()
+        val failures = BookHelp.saveImages(
+            bookSource = bookSource,
+            book = book,
+            bookChapter = chapter,
+            content = content,
+            concurrency = if (isManga) MANGA_CHAPTER_IMAGE_CONCURRENCY else 1,
+            onProgress = onProgress,
+            explicitDownload = explicitDownload,
+            imageDownloadGate = if (isManga) mangaImageDownloadGate else null,
+        )
+        if (isManga) {
+            val elapsedMs = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(1L)
+            val successCount = (imageCount - failures).coerceAtLeast(0)
+            Log.i(
+                TAG,
+                "chapter=${chapter.index} images=$imageCount success=$successCount " +
+                    "failures=$failures contentMs=$contentElapsedMs imageMs=$elapsedMs " +
+                    "rate=${"%.2f".format(successCount * 1000f / elapsedMs)}/s",
+            )
+        }
         if (!BookHelp.isChapterImageCacheComplete(book, chapter, failures)) {
             throw NoStackTraceException("${book.name} ${chapter.title} 图片缓存未完成")
         }

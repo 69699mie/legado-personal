@@ -20,6 +20,9 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.drawable.Icon
 import android.media.AudioManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.TrafficStats
 import android.os.Build
 import android.os.Handler
@@ -215,6 +218,7 @@ import java.text.Collator
 
 private const val MEDIA_ARTWORK_SIZE_PX = 512
 private const val MEDIA_ARTWORK_JPEG_QUALITY = 90
+private const val CELLULAR_PLAYBACK_HINT = "正在使用移动流量"
 
 data class RecentWatchedItem(
     val fid: String,
@@ -505,9 +509,22 @@ fun VideoScraperScreen(isActive: Boolean = true, modifier: Modifier = Modifier, 
     }
 
     BackHandler(enabled = uiState.currentSeries != null || viewAllCategory != null || showAllHistoryPage) {
-        if (uiState.currentSeries != null) viewModel.selectSeries(null)
-        else if (viewAllCategory != null) viewAllCategory = null
-        else if (showAllHistoryPage) { if (isSelectionMode) { isSelectionMode = false; selectedTitles.clear() } else showAllHistoryPage = false }
+        when {
+            // 全局播放器覆盖在影视 Tab 上时，系统返回可能先到达详情页 Handler。
+            // 这里必须走统一退出出口：停止播放并保留 currentSeries，返回后仍落在本剧详情页。
+            uiState.currentSeries != null && viewModel.isPlaybackActive() ->
+                viewModel.exitPlayer(clearDetail = false)
+            uiState.currentSeries != null -> viewModel.selectSeries(null)
+            viewAllCategory != null -> viewAllCategory = null
+            showAllHistoryPage -> {
+                if (isSelectionMode) {
+                    isSelectionMode = false
+                    selectedTitles.clear()
+                } else {
+                    showAllHistoryPage = false
+                }
+            }
+        }
     }
 
     Box(modifier = Modifier.fillMaxSize().background(AppBackgroundColor)) {
@@ -1303,12 +1320,15 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
     var netRetryTip by remember { mutableStateOf(false) }
     // 一起看的两句提示（「张三」已退出房间 / 房主已离开，房间已结束）：单独一份，固定 2 秒消失
     var partyNoticeMessage by remember { mutableStateOf<String?>(null) }
+    // 移动网络提醒：仅在线播放且首帧就绪后出现；本地 file:// 播放不提示。
+    var cellularNotice by remember(currentFile.fid) { mutableStateOf<String?>(null) }
 
     var lastCenterMessage by remember { mutableStateOf<String?>(null) }
     val currentCenterMessage = when {
         isLongPressing && showLongPressText -> "2.0x快进中"
         partyNoticeMessage != null -> partyNoticeMessage
         playerToastMessage != null -> playerToastMessage
+        cellularNotice != null -> cellularNotice
         else -> null
     }
 
@@ -1330,6 +1350,13 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
         if (playerToastMessage != null) {
             delay(2500)
             playerToastMessage = null
+        }
+    }
+
+    LaunchedEffect(cellularNotice, currentFile.fid) {
+        if (cellularNotice != null) {
+            delay(2500)
+            cellularNotice = null
         }
     }
 
@@ -1356,6 +1383,18 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
     }
 
     val originalBrightness = remember { activity?.window?.attributes?.screenBrightness ?: WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE }
+    // 自动亮度时 window.screenBrightness 是 -1，不能把它误当成 0% 或写死成 50%。
+    // 这里只读取系统亮度滑块作为本次手势的起点；不会写系统设置，退出播放器仍恢复原窗口值。
+    val systemBrightness01 = remember(activity) {
+        activity?.let {
+            runCatching {
+                android.provider.Settings.System.getInt(
+                    it.contentResolver,
+                    android.provider.Settings.System.SCREEN_BRIGHTNESS
+                ) / 255f
+            }.getOrNull()
+        }
+    }
     DisposableEffect(Unit) {
         onDispose {
             if (!isInMultiWindowMode) activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
@@ -1391,6 +1430,68 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
             android.util.Log.d("Video", "缓冲卡住超过 30 秒，转网络异常小提示")
         }
     }
+
+    // 在线播放使用移动数据时给一次轻提示；本地 file:// 缓存不提示。
+    // 监听默认网络变化，Wi-Fi 播放中途切到蜂窝网络时再提示一次。
+    val isLocalPlayback = url.startsWith("file:")
+    DisposableEffect(currentFile.fid, hasReadyOnce, isLocalPlayback, context) {
+        if (!hasReadyOnce || isLocalPlayback) {
+            onDispose { }
+        } else {
+            val connectivityManager =
+                context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+
+            fun isCellularActive(): Boolean {
+                val caps = connectivityManager
+                    ?.getNetworkCapabilities(connectivityManager.activeNetwork)
+                    ?: return false
+                return caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) &&
+                    !caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+            }
+
+            var lastCellular = isCellularActive()
+            android.util.Log.d(
+                "PlaybackNetwork",
+                "monitor start fid=${currentFile.fid.take(8)} cellular=$lastCellular"
+            )
+            if (lastCellular) {
+                cellularNotice = CELLULAR_PLAYBACK_HINT
+                android.util.Log.d(
+                    "PlaybackNetwork",
+                    "cellular playback notice fid=${currentFile.fid.take(8)}"
+                )
+            }
+
+            val networkCallback = object : ConnectivityManager.NetworkCallback() {
+                override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+                    val cellular = isCellularActive()
+                    if (cellular && !lastCellular) {
+                        cellularNotice = CELLULAR_PLAYBACK_HINT
+                        android.util.Log.d(
+                            "PlaybackNetwork",
+                            "wifi_to_cellular notice fid=${currentFile.fid.take(8)}"
+                        )
+                    }
+                    lastCellular = cellular
+                }
+
+                override fun onLost(network: Network) {
+                    lastCellular = isCellularActive()
+                }
+            }
+
+            runCatching {
+                connectivityManager?.registerDefaultNetworkCallback(networkCallback)
+            }.onFailure {
+                android.util.Log.w("PlaybackNetwork", "register callback failed", it)
+            }
+
+            onDispose {
+                runCatching { connectivityManager?.unregisterNetworkCallback(networkCallback) }
+            }
+        }
+    }
+
     // 播放页不再显示任何一起看状态条，连接/重连/出错统一在「一起看」面板里看
     // 一起看双向同步：本地操作时间 / 远端应用时间 / 最近一次跨集切换时间，用于防回环与防对切
     var lastLocalActionAt by remember { mutableLongStateOf(0L) }
@@ -2561,12 +2662,29 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
         .pointerInput(isLocked, isInPip.value, showControls) {
         if (isLocked || isInPip.value) { if (isLocked && !isInPip.value) detectTapGestures(onTap = { showUnlockIcon = true }); return@pointerInput }
         var gestureMode = ""; var startX = 0f; var startY = 0f; var startPos = 0L; var startBrightness = 0f; var startVolume = 0
+        var lastBrightnessLogPct = -1
         // 亮度/音量手势里绝不写 showControls：这个 pointerInput 的 key 里有 showControls，
         // 手势进行中改它会把整个手势探测器销毁重建，正在进行的拖动被 cancel，
         // onDragEnd/onDragCancel 都不会回调 —— 结果是 HUD 卡住不退、音量/亮度只能滑一小格。
         // 控制条改成按 gestureType 立即隐藏（见控制条那层），松手时再在回调里真正收起。
         detectDragGestures(
-            onDragStart = { offset -> gestureMode = ""; startX = offset.x; startY = offset.y; startPos = exoPlayer.currentPosition; seekWasPlaying = exoPlayer.isPlaying; startBrightness = activity?.window?.attributes?.screenBrightness?.let { if (it < 0) 0.5f else it } ?: 0.5f; startVolume = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC) },
+            onDragStart = { offset ->
+                gestureMode = ""
+                startX = offset.x
+                startY = offset.y
+                startPos = exoPlayer.currentPosition
+                seekWasPlaying = exoPlayer.isPlaying
+                val windowBrightness = activity?.window?.attributes?.screenBrightness
+                startBrightness = windowBrightness?.takeIf { it in 0f..1f }
+                    ?: systemBrightness01
+                    ?: 0.5f
+                lastBrightnessLogPct = -1
+                startVolume = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                android.util.Log.i(
+                    "VideoBrightness",
+                    "drag start window=$windowBrightness system=$systemBrightness01 start=$startBrightness"
+                )
+            },
             onDrag = { change, _ ->
                 val deltaX = change.position.x - startX; val deltaY = change.position.y - startY; val absX = abs(deltaX); val absY = abs(deltaY)
                 if (gestureMode.isEmpty()) {
@@ -2598,7 +2716,19 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
                         val newB = (startBrightness - (deltaY / size.height)).coerceIn(0f, 1f)
                         gestureValue = newB
                         brightnessDisplayValue = newB
-                        activity?.window?.let { val params = it.attributes; params.screenBrightness = newB; it.attributes = params }
+                        activity?.window?.let { window ->
+                            val params = window.attributes
+                            params.screenBrightness = newB
+                            window.attributes = params
+                            val pct = (newB * 100).roundToInt()
+                            if (pct != lastBrightnessLogPct) {
+                                lastBrightnessLogPct = pct
+                                android.util.Log.i(
+                                    "VideoBrightness",
+                                    "apply pct=$pct value=$newB window=${window.attributes.screenBrightness}"
+                                )
+                            }
+                        }
 
                         if (newB == 0f && !hasVibratedBrightnessMin) { haptic.performHapticFeedback(HapticFeedbackType.LongPress); hasVibratedBrightnessMin = true }
                         if (newB > 0f) hasVibratedBrightnessMin = false
@@ -2640,11 +2770,17 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
                     } else currentPosition = dragStartPosition
                 };
                 // 亮度/音量手势结束后才真正收起控制条：此时手势已经结束，改 showControls 不会再打断它
+                if (gestureMode == "brightness") {
+                    android.util.Log.i("VideoBrightness", "drag end value=$brightnessDisplayValue")
+                }
                 if (gestureMode == "brightness" || gestureMode == "volume") showControls = false
                 gestureMode = ""; gestureType = ""; isDraggingSeekBar = false
             },
             onDragCancel = {
                 if (gestureMode == "seek") currentPosition = dragStartPosition
+                if (gestureMode == "brightness") {
+                    android.util.Log.i("VideoBrightness", "drag cancel value=$brightnessDisplayValue")
+                }
                 if (gestureMode == "brightness" || gestureMode == "volume") showControls = false
                 gestureMode = ""; gestureType = ""; isDraggingSeekBar = false
             }
@@ -2780,12 +2916,20 @@ fun InternalVideoPlayer(url: String, title: String, cookie: String, series: Medi
                     .border(1.dp, Color.White.copy(alpha = 0.1f), RoundedCornerShape(10.dp))
                     .padding(horizontal = 20.dp, vertical = 12.dp)
             ) {
-                AppText(
-                    text = lastCenterMessage ?: "",
-                    color = Color.White,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Medium
-                )
+                if (lastCenterMessage == CELLULAR_PLAYBACK_HINT) {
+                    AnimatedLoadingDots(
+                        color = Color.White,
+                        fontSize = 14.sp,
+                        text = CELLULAR_PLAYBACK_HINT
+                    )
+                } else {
+                    AppText(
+                        text = lastCenterMessage ?: "",
+                        color = Color.White,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
             }
         }
 
@@ -3812,6 +3956,20 @@ fun MediaDetailScreen(
             io.legado.app.ui.main.video.offline.VideoDownloadsScreen(
                 seriesTitle = series.title,
                 onBack = { showDownloadsPage = false },
+                onPlayEpisode = { episode ->
+                    val started = runCatching {
+                        viewModel.playOfflineEpisode(episode.fid)
+                    }.getOrDefault(false)
+                    if (started) {
+                        showDownloadsPage = false
+                    } else {
+                        android.widget.Toast.makeText(
+                            context,
+                            "本地视频文件不存在，可能已被清理",
+                            android.widget.Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                },
             )
         }
     }
@@ -3878,41 +4036,67 @@ fun MediaDetailScreen(
                                 isCurrent -> Color(0xFF333333)
                                 else -> Color(0xFF333333)
                             }
+                            // 外层不裁剪，给右下角外凸的下载角标留出空间；内层才是按钮背景和点击区。
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(40.dp)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(bg)
-                                    .then(
-                                        if (isCurrent) Modifier.border(1.5.dp, Color(0xFF333333), RoundedCornerShape(12.dp))
-                                        else Modifier
-                                    )
-                                    .combinedClickable(
-                                        onClick = {
-                                            if (allEpisodesSelecting) {
-                                                if (picked) allEpisodesPicked.remove(file.fid) else allEpisodesPicked.add(file.fid)
-                                            } else {
-                                                showAllEpisodesDialog = false
-                                                onPlay(series, file)
-                                            }
-                                        },
-                                        onLongClick = {
-                                            // 长按进入选择态并自动勾上这一集
-                                            allEpisodesSelecting = true
-                                            if (!picked) allEpisodesPicked.add(file.fid)
-                                        },
-                                    ),
-                                contentAlignment = Alignment.Center
                             ) {
-                                AppText(
-                                    text = label + if (downloaded) " ⬇" else "",
-                                    color = fg,
-                                    fontSize = 14.sp,
-                                    fontWeight = if (isCurrent || picked) FontWeight.Bold else FontWeight.Medium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(bg)
+                                        .then(
+                                            if (isCurrent) Modifier.border(1.5.dp, Color(0xFF333333), RoundedCornerShape(12.dp))
+                                            else Modifier
+                                        )
+                                        .combinedClickable(
+                                            onClick = {
+                                                if (allEpisodesSelecting) {
+                                                    if (picked) allEpisodesPicked.remove(file.fid) else allEpisodesPicked.add(file.fid)
+                                                } else {
+                                                    showAllEpisodesDialog = false
+                                                    onPlay(series, file)
+                                                }
+                                            },
+                                            onLongClick = {
+                                                // 长按进入选择态并自动勾上这一集
+                                                allEpisodesSelecting = true
+                                                if (!picked) allEpisodesPicked.add(file.fid)
+                                            },
+                                        ),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    AppText(
+                                        text = label,
+                                        color = fg,
+                                        fontSize = 14.sp,
+                                        fontWeight = if (isCurrent || picked) FontWeight.Bold else FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 8.dp),
+                                    )
+                                }
+                                if (downloaded) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.BottomEnd)
+                                            .offset(x = 3.dp, y = 3.dp)
+                                            .size(16.dp)
+                                            .clip(CircleShape)
+                                            .background(Color(0xFF111111))
+                                            .border(1.5.dp, Color.White, CircleShape),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Check,
+                                            contentDescription = "已下载",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(10.dp),
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -4294,10 +4478,11 @@ private fun LibraryScanButton(
             }
         }
         when {
-            isLoading -> BearScrapeStatus(
-                scraping = true,
-                done = false,
-                modifier = Modifier.size(20.dp)
+            isLoading -> AppText(
+                text = if (total > 0) "${(animated * 100).roundToInt()}%" else "…",
+                color = Color(0xFF1A1A1A),
+                fontSize = 7.sp,
+                fontWeight = FontWeight.Bold,
             )
             showDone -> BearScrapeStatus(
                 scraping = false,

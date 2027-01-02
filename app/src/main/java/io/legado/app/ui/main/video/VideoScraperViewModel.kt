@@ -1531,12 +1531,63 @@ class VideoScraperViewModel(
         if (isLibraryMode && !hasLoadedLibrary) loadLibraryVideos()
     }
 
+    /**
+     * 播放器退出后要恢复的详情页。
+     *
+     * 缓存管理直达播放时，导航栈里可能没有详情页；播放过程中个别返回/刷新回调也可能把
+     * currentSeries 清空。用这个字段保留本次播放所属剧集，退出播放器时恢复。
+     */
+    private var lastDetailSeries: MediaSeries? = null
+
+    fun isPlaybackActive(): Boolean = isPlaybackActive(_uiState.value)
+
+    private fun isPlaybackActive(state: VideoUiState): Boolean {
+        return state.playUrl != null || state.currentPlayFile != null || state.isDirectPlay
+    }
+
     fun selectSeries(series: MediaSeries?) {
+        if (series != null) {
+            lastDetailSeries = series
+        } else if (isPlaybackActive(_uiState.value)) {
+            // 播放中不允许子页面的返回重组/刷新竞态把底层详情清空；否则播放器还在时全局播放层
+            // 会因 currentSeries=null 被移除，返回后直接落到影视库首页。真正退出由 exitPlayer() 处理。
+            android.util.Log.i(
+                "VideoBackTrace",
+                "ignore selectSeries(null) while playback is active",
+                Throwable("selectSeriesNullTrace")
+            )
+            return
+        } else {
+            lastDetailSeries = null
+        }
         _uiState.update { it.copy(currentSeries = series) }
         // P0：用户刚点开的这部排到补标题队首，缺标题就顺手补上（有 8 小时节流兜底，不会每次点都请求）
         series?.let {
             prioritizeTitleRefresh(it.id)
             startBackgroundTitleRefresh()
+        }
+    }
+
+    /**
+     * 全局播放器返回入口：先停止播放，再决定回详情页还是影视首页。
+     * 一起看房间退出时按产品要求回首页；普通本地/在线播放保留或恢复所属剧详情。
+     */
+    fun exitPlayer(clearDetail: Boolean): MediaSeries? {
+        val fallbackSeries = _uiState.value.currentSeries ?: lastDetailSeries
+        stopPlaying()
+        return if (clearDetail) {
+            lastDetailSeries = null
+            _uiState.update { it.copy(currentSeries = null) }
+            null
+        } else {
+            val target = fallbackSeries ?: lastDetailSeries
+            if (target != null) {
+                lastDetailSeries = target
+                _uiState.update { it.copy(currentSeries = target) }
+                prioritizeTitleRefresh(target.id)
+                startBackgroundTitleRefresh()
+            }
+            target
         }
     }
 
@@ -3129,6 +3180,7 @@ class VideoScraperViewModel(
         val realSeries = if (series.id.startsWith("temp_")) {
             _uiState.value.seriesList.find { s -> s.videos.any { it.fid == file.fid } } ?: series
         } else series
+        lastDetailSeries = realSeries
 
         val cookie = _uiState.value.cookie
         
@@ -3176,19 +3228,34 @@ class VideoScraperViewModel(
             videoSettingsRepository.recentWatchedVideos = resultArray.toString()
         } catch (e: Exception) { e.printStackTrace() }
 
+        // 这一集手机里已经有完整文件：在第一次更新播放状态时就直接写入 file:// URI，
+        // 避免先出现一帧“空播放地址/详情页”，再跳到播放器。
+        val offlineFile = VideoOffline.localFile(file.fid)
+        if (offlineFile != null) {
+            val localUri = android.net.Uri.fromFile(offlineFile).toString()
+            android.util.Log.i(
+                "OfflinePlayback",
+                "bind file uri fid=${file.fid.take(8)} series=${realSeries.title} file=${offlineFile.name}"
+            )
+            _uiState.update {
+                it.copy(
+                    playUrl = localUri,
+                    playTitle = titleText,
+                    currentSeries = realSeries,
+                    currentPlayFile = file,
+                    pendingPlayFid = null,
+                    isDirectPlay = false
+                )
+            }
+            return
+        }
+
         val isSameSeriesSwitch = _uiState.value.currentSeries?.id == realSeries.id && _uiState.value.playUrl != null
 
         if (isSameSeriesSwitch) {
             _uiState.update { it.copy(playTitle = titleText, currentSeries = realSeries, pendingPlayFid = file.fid) }
         } else {
             _uiState.update { it.copy(playUrl = null, playTitle = titleText, currentSeries = realSeries, currentPlayFile = file, pendingPlayFid = null, isDirectPlay = false) }
-        }
-
-        // 这一集手机里已经有完整文件：直接读本地，不去解析直链（断网也能看）
-        val offlineFile = VideoOffline.localFile(file.fid)
-        if (offlineFile != null) {
-            _uiState.update { it.copy(playUrl = "file://" + offlineFile.absolutePath, currentPlayFile = file, pendingPlayFid = null) }
-            return
         }
         // 记录是「已下载」但文件没了（被清理/手动删了）：清掉这条记录，退回在线播，提示一次
         if (VideoOffline.find(file.fid)?.status == OfflineEpisode.Status.DONE) {
@@ -3351,6 +3418,111 @@ class VideoScraperViewModel(
             it.copy(playUrl = url, playTitle = displayName, currentSeries = series,
                 currentPlayFile = file, isDirectPlay = false)
         }
+    }
+
+    /**
+     * 从「缓存管理」直接播放已下载剧集。
+     *
+     * 网盘资料还在时走完整的原播放链路（剧集列表、进度、字幕、连播都不变）；
+     * 网盘列表里找不到 fid 时，用本地下载记录和文件临时拼一个离线剧集列表，
+     * 保证文件仍在手机上时不会因为源目录刷新/删除而无法播放。
+     */
+    fun playOfflineEpisode(fid: String): Boolean {
+        val episode = VideoOffline.find(fid)
+        if (episode == null) {
+            android.util.Log.w("OfflinePlayback", "missing download record fid=${fid.take(8)}")
+            return false
+        }
+        val localFile = VideoOffline.localFile(fid)
+        if (localFile == null) {
+            val expected = java.io.File(VideoOffline.rootDir, episode.relPath)
+            android.util.Log.w(
+                "OfflinePlayback",
+                "missing local file fid=${fid.take(8)} status=${episode.status} " +
+                    "path=${expected.absolutePath} exists=${expected.exists()} length=${expected.length()}"
+            )
+            return false
+        }
+
+        android.util.Log.i(
+            "OfflinePlayback",
+            "start local playback fid=${fid.take(8)} file=${localFile.name} length=${localFile.length()}"
+        )
+        VideoOffline.markPlaying(fid)
+
+        val remoteSeries = _uiState.value.seriesList.find { series ->
+            series.videos.any { it.fid == fid }
+        }
+        if (remoteSeries != null) {
+            val remoteFile = remoteSeries.videos.firstOrNull { it.fid == fid }
+            if (remoteFile != null) {
+                playVideo(appCtx, remoteSeries, remoteFile)
+                return true
+            }
+        }
+
+        data class LocalCachedEpisode(
+            val item: OfflineEpisode,
+            val file: File,
+            val parsed: ParsedVideoName?,
+            val episodeNumber: Int?,
+        )
+
+        val localEpisodes = VideoOffline.items.value
+            .filter {
+                it.seriesTitle == episode.seriesTitle &&
+                    it.status == OfflineEpisode.Status.DONE
+            }
+            .mapNotNull { item ->
+                val file = VideoOffline.localFile(item.fid) ?: return@mapNotNull null
+                val parsed = runCatching {
+                    VideoFileNameParser.parse(file.name)
+                }.getOrNull()
+                val number = extractEpisodeNumber(item.epTitle, parsed?.episode)
+                    .takeIf { n -> n > 0 }
+                    ?: extractEpisodeNumber(file.name, parsed?.episode).takeIf { n -> n > 0 }
+                LocalCachedEpisode(item, file, parsed, number)
+            }
+            .sortedWith(
+                compareBy<LocalCachedEpisode> { it.episodeNumber ?: Int.MAX_VALUE }
+                    .thenBy { it.item.epTitle }
+                    .thenBy { it.file.name }
+            )
+
+        if (localEpisodes.isEmpty()) {
+            android.util.Log.w("OfflinePlayback", "no playable DONE episodes series=${episode.seriesTitle}")
+            return false
+        }
+
+        val videoFiles = localEpisodes.map { cached ->
+            QuarkFile(
+                fid = cached.item.fid,
+                name = cached.file.name,
+                isFolder = false,
+                category = "剧集",
+                folderPath = listOf(episode.seriesTitle),
+                parsedInfo = cached.parsed,
+                size = cached.item.doneBytes.takeIf { it > 0 } ?: cached.file.length(),
+            )
+        }
+        val currentIndex = localEpisodes.indexOfFirst { it.item.fid == fid }
+            .takeIf { it >= 0 } ?: 0
+        val currentFile = videoFiles[currentIndex]
+
+        val offlineSeries = MediaSeries(
+            id = "offline-local-${episode.seriesTitle.hashCode()}",
+            title = episode.seriesTitle.ifBlank { "本地缓存" },
+            originalParsedTitle = episode.seriesTitle,
+            year = null,
+            category = "剧集",
+            posterUrl = episode.posterUrl,
+            videos = videoFiles,
+            // 本地兜底数据没有完整刮削资料；标记为已编辑，避免详情页因 poster 为空一直显示骨架屏。
+            isManuallyEdited = true,
+        )
+
+        playVideo(appCtx, offlineSeries, currentFile)
+        return true
     }
 
     fun handlePendingPlayRequest() {

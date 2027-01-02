@@ -162,7 +162,7 @@ fun MainScreen(
     val coroutineScope = rememberCoroutineScope()
     
     val homeViewModel: HomeViewModel = koinViewModel()
-    val videoViewModel: VideoScraperViewModel = koinViewModel()
+    val videoViewModel = LocalVideoPlayerViewModel.current
     val videoSettingsRepository = koinInject<VideoSettingsRepository>()
     
     val videoUiState by videoViewModel.uiState.collectAsStateWithLifecycle()
@@ -173,8 +173,17 @@ fun MainScreen(
     // 屏幕就一直横着，得杀进程才能转回来。
     var wasVideoPlaying by remember { mutableStateOf(false) }
     LaunchedEffect(isVideoPlaying) {
-        if (wasVideoPlaying && !isVideoPlaying) {
-            (context as? ComponentActivity)?.requestedOrientation =
+        val activity = context as? ComponentActivity
+        if (isVideoPlaying) {
+            if (activity != null &&
+                !activity.isInPictureInPictureMode &&
+                !activity.isInMultiWindowMode
+            ) {
+                activity.requestedOrientation =
+                    android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            }
+        } else if (wasVideoPlaying) {
+            activity?.requestedOrientation =
                 android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         }
         wasVideoPlaying = isVideoPlaying
@@ -238,6 +247,16 @@ fun MainScreen(
         }
         videoSettingsRepository.pendingPlayFid = fid
         videoViewModel.handlePendingPlayRequest()
+    }
+
+    // 缓存管理页使用 Activity 共享 VM 提前写入播放状态；回到 MainScreen 时直接把分页定位到影视 Tab。
+    // 全局播放器会覆盖底层页面，退出后则停在 Video Tab 的对应详情页。
+    LaunchedEffect(isVideoPlaying) {
+        if (!isVideoPlaying) return@LaunchedEffect
+        val targetIndex = destinations.indexOfFirst { it == MainDestination.Video }
+        if (targetIndex >= 0 && pagerState.currentPage != targetIndex) {
+            pagerState.scrollToPage(targetIndex)
+        }
     }
 
     /** 真正执行「跟随房主这一集」：本机有就播本机，没有就要直链；剧名/集标题缺失时现读一次兜底 */
@@ -672,8 +691,11 @@ fun MainScreen(
                                         sharedTransitionScope = sharedTransitionScope,
                                         animatedVisibilityScope = animatedVisibilityScope,
                                     )
-                                    MainDestination.Explore -> VideoLibraryScreen()
-                                    MainDestination.Video -> VideoScraperScreen(isActive = page == pagerState.currentPage)
+                                    MainDestination.Explore -> VideoLibraryScreen(viewModel = videoViewModel)
+                                    MainDestination.Video -> VideoScraperScreen(
+                                        isActive = page == pagerState.currentPage,
+                                        viewModel = videoViewModel,
+                                    )
                                     MainDestination.Rss -> RssRouteScreen(
                                         onOpenSort = { sourceUrl, sortUrl, key -> onNavigateToRssSort(sourceUrl, sortUrl, key) },
                                         onOpenRead = { title, origin, link, openUrl, startPage -> onNavigateToRssRead(title, origin, link, openUrl, startPage) },
@@ -829,9 +851,8 @@ fun MainScreen(
                     if (partyNow.active) {
                         if (partyNow.isHost) WatchPartySession.leaveAndForget() else WatchPartySession.leave()
                     }
-                    videoViewModel.stopPlaying()
-                    // 一起看进的播放页，退出直接回影视库首页；普通单机播放仍然回本剧详情页
-                    if (fromRoom) videoViewModel.selectSeries(null)
+                    // 一起看进的播放页，退出直接回影视库首页；普通单机/缓存直达播放都恢复本剧详情页。
+                    videoViewModel.exitPlayer(clearDetail = fromRoom)
                 }
             )
         }

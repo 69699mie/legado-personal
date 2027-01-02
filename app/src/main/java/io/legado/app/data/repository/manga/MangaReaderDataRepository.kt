@@ -152,18 +152,14 @@ class MangaReaderDataRepository(
     }
 
     override suspend fun prefetchChapter(bookUrl: String, chapterIndex: Int) {
-        // 💡 彻底斩断实体离线下载！阅读器内的流畅阅读全权交由 Coil 的临时缓存负责。
-        // 加入了一个简单的条件判断，防止 R8 将其优化还原。
-        if (System.currentTimeMillis() > 0) {
-            return
-        }
         val book = database.bookDao.getBook(bookUrl) ?: return
         if (book.isLocal) return
+        // 用户在漫画设置中显式开启“自动离线缓存”后，这些章节按正式离线下载保留。
         bookCacheDownloadGateway.start(
             CacheDownloadRequest(
                 bookUrl = bookUrl,
                 selection = ChapterSelection.Single(chapterIndex),
-                source = CacheDownloadSource.ReadPreload,
+                source = CacheDownloadSource.Manual,
             )
         )
     }

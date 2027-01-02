@@ -19,7 +19,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
@@ -118,7 +121,22 @@ object VideoOffline {
             .readTimeout(30, TimeUnit.SECONDS)
             .writeTimeout(30, TimeUnit.SECONDS)
             .followRedirects(true)
+            .retryOnConnectionFailure(true)
+            // 离线分片与播放器预读使用同一经验配置：强制 HTTP/1.1，避免多个 Range
+            // 请求在 HTTP/2 上被复用到同一条 TCP 连接后被单流限速。
+            .protocols(listOf(Protocol.HTTP_1_1))
+            .dispatcher(
+                Dispatcher().apply {
+                    maxRequests = 16
+                    maxRequestsPerHost = 16
+                }
+            )
+            .connectionPool(ConnectionPool(8, 5, TimeUnit.MINUTES))
             .build()
+    }
+
+    private val parallelDownloader = EpisodeParallelDownloader(client) { fid ->
+        urlProvider?.invoke(fid)
     }
 
     // ---------- 目录与索引 ----------
@@ -328,6 +346,7 @@ object VideoOffline {
         if (ep != null) {
             File(rootDir, ep.relPath).delete()
             File(rootDir, ep.relPath + ".part").delete()
+            File(rootDir, ep.relPath + ".part.meta.json").delete()
         }
         _items.value = _items.value.filterNot { it.fid == fid }
         save()
@@ -377,13 +396,21 @@ object VideoOffline {
         if (ep0.status == OfflineEpisode.Status.DONE) return
         val target = File(rootDir, ep0.relPath)
         val part = File(rootDir, ep0.relPath + ".part")
+        val metaFile = File(rootDir, ep0.relPath + ".part.meta.json")
         target.parentFile?.mkdirs()
         update(fid) { it.copy(status = OfflineEpisode.Status.DOWNLOADING, message = null) }
 
         var attempt = 0
         while (attempt < 2) {
             attempt++
+            val resolveStartedAt = System.currentTimeMillis()
             val source = urlProvider?.invoke(fid)
+            val networkType = if (isMobileNetwork()) "cellular" else "wifi_or_other"
+            LogUtils.d(
+                TAG,
+                "解析下载直链耗时 ${System.currentTimeMillis() - resolveStartedAt}ms " +
+                    "network=$networkType fid=$fid"
+            )
             val url = source?.url
             if (url.isNullOrBlank()) {
                 update(fid) { it.copy(status = OfflineEpisode.Status.FAILED, message = "解析下载地址失败") }
@@ -403,6 +430,76 @@ object VideoOffline {
                     return
                 }
             }
+
+            val tryParallel = metaFile.exists() ||
+                (!part.exists() && ep0.totalBytes >= EpisodeParallelDownloader.MIN_PARALLEL_SIZE)
+            val parallelSource = source
+            if (tryParallel && parallelSource != null) {
+                val result = parallelDownloader.download(
+                    fid = fid,
+                    initial = parallelSource,
+                    part = part,
+                    metaFile = metaFile,
+                    knownTotal = ep0.totalBytes,
+                    onTotal = { total ->
+                        update(fid, persist = false) { it.copy(totalBytes = total) }
+                    },
+                    onProgress = { done ->
+                        update(fid, persist = false) { it.copy(doneBytes = done) }
+                    },
+                )
+
+                when (result) {
+                    EpisodeParallelDownloader.Result.Completed -> {
+                        if (target.exists()) target.delete()
+                        if (part.renameTo(target)) {
+                            metaFile.delete()
+                            update(fid) {
+                                it.copy(
+                                    status = OfflineEpisode.Status.DONE,
+                                    doneBytes = target.length(),
+                                    totalBytes = target.length(),
+                                    message = null,
+                                )
+                            }
+                            LogUtils.d(TAG, "并行下载完成并转存 ${target.name}")
+                        } else {
+                            update(fid) {
+                                it.copy(status = OfflineEpisode.Status.FAILED, message = "转存失败")
+                            }
+                        }
+                        return
+                    }
+
+                    is EpisodeParallelDownloader.Result.Paused -> {
+                        update(fid) {
+                            it.copy(status = OfflineEpisode.Status.PAUSED, message = result.message)
+                        }
+                        return
+                    }
+
+                    is EpisodeParallelDownloader.Result.Failed -> {
+                        update(fid) {
+                            it.copy(status = OfflineEpisode.Status.FAILED, message = result.message)
+                        }
+                        return
+                    }
+
+                    EpisodeParallelDownloader.Result.Unsupported -> {
+                        if (metaFile.exists()) {
+                            update(fid) {
+                                it.copy(
+                                    status = OfflineEpisode.Status.FAILED,
+                                    message = "下载断点信息异常，请删除任务后重试"
+                                )
+                            }
+                            return
+                        }
+                        // 新任务探测发现不支持 Range 或文件太小：继续走下面的单连接下载。
+                    }
+                }
+            }
+
             val req = Request.Builder()
                 .url(url)
                 .header("User-Agent", UA)
@@ -457,6 +554,8 @@ object VideoOffline {
                     if (!append) part.delete()
                     var naturalEof = false
                     var sessionBytes = 0L
+                    val streamStartedAt = System.currentTimeMillis()
+                    var firstByteAt = 0L
                     FileOutputStream(part, append).use { out ->
                         body.byteStream().use { input ->
                             val buf = ByteArray(BUFFER)
@@ -471,6 +570,7 @@ object VideoOffline {
                                     break
                                 }
                                 if (n <= 0) break
+                                if (firstByteAt == 0L) firstByteAt = System.currentTimeMillis()
                                 out.write(buf, 0, n)
                                 sessionBytes += n
                                 val done = startBytes + sessionBytes
@@ -486,6 +586,17 @@ object VideoOffline {
                                 it.copy(
                                     doneBytes = done,
                                     totalBytes = if (expectedTotal > 0L) expectedTotal else max(it.totalBytes, done),
+                                )
+                            }
+                            val costMs = System.currentTimeMillis() - streamStartedAt
+                            if (sessionBytes > 0L && costMs > 0L) {
+                                val speedMb = sessionBytes * 1000.0 / costMs / 1024.0 / 1024.0
+                                val ttfbMs = if (firstByteAt > 0L) firstByteAt - streamStartedAt else -1L
+                                LogUtils.d(
+                                    TAG,
+                                    "单连接下载速度 fid=$fid bytes=$sessionBytes " +
+                                        "cost=${costMs}ms ttfb=${ttfbMs}ms " +
+                                        "speed=${String.format("%.2f", speedMb)}MB/s code=${r.code}"
                                 )
                             }
                         }
